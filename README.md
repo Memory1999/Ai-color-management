@@ -21,6 +21,8 @@ chmod +x run.sh
 若系统提示无法验证开发者，在该图标上按住 Control 再点「打开」。
 「文件 → 打开」可以选择 PDF、TIFF、PSD、JPEG 和 PNG。
 
+**PDF 专色分版**需要 Ghostscript。在项目目录运行 `./install-ghostscript.sh`，按提示输入电脑密码即可；装好后重新打开墨衡。没有 Ghostscript 时，PDF 专色会并入四色，界面会提示。
+
 也可以自己准备环境：
 
 ```bash
