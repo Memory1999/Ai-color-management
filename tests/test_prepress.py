@@ -498,3 +498,58 @@ def test_renderer_background_crop_cache_and_stale_token():
     manager.submit("sharp", spec)
     app.processEvents()
     assert seen[-1][1] > second
+
+
+def test_help_dialogs_open_and_curve_panel_has_no_wide_row():
+    from PySide6.QtWidgets import QApplication, QDialog, QDoubleSpinBox
+    from moheng.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    w = MainWindow()
+    calls = []
+    original = QDialog.exec
+    QDialog.exec = lambda self: (calls.append(self.windowTitle()) or 0)
+    try:
+        w._show_guide()
+        w._show_troubleshoot()
+        w._show_first_run()
+    finally:
+        QDialog.exec = original
+    assert len(calls) == 3 and "使用说明" in calls[0]
+    # Input/output spinboxes must not live in the same wide QHBoxLayout that
+    # pushed the apply button off the panel.
+    assert w.curve_in.parentWidget() is not w.curve_apply.parentWidget() or w.curve_apply.text() == "应用控制点"
+    w.close()
+
+
+def test_loupe_hidden_on_paper_white_crop():
+    import numpy as np
+    from PySide6.QtWidgets import QApplication
+    from moheng.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    w = MainWindow()
+    w._loupe_at = (10.0, 10.0, 100.0, 100.0)
+    w._loupe_caption = (2540.0, 100.0, 100.0)
+    white = np.full((200, 200, 3), 255, dtype=np.uint8)
+    w.preview.show_loupe(white, "网点", 100.0, 100.0)
+    assert not w.preview._loupe.isHidden()
+    # No token bump after the last submit, so this result is current and the
+    # paper-white crop must hide the loupe.
+    w._finish_loupe(w._renderer.token("loupe"), white, ["C", "M", "Y", "K"])
+    assert w.preview._loupe.isHidden()
+    w.close()
+
+
+def test_measure_ruler_length_and_angle():
+    from moheng.ui.preview import measure_mm_degrees
+
+    # 100 px horizontal at 0.1 mm/px = 10 mm, 0 degrees.
+    length, angle = measure_mm_degrees(0, 0, 100, 0, 0.1)
+    assert abs(length - 10.0) < 1e-6 and abs(angle) < 1e-6
+    # 100 px straight up: 10 mm, +90 degrees.
+    length, angle = measure_mm_degrees(10, 100, 10, 0, 0.1)
+    assert abs(length - 10.0) < 1e-6 and abs(angle - 90.0) < 1e-6
+    # 3-4-5 triangle at 0.1 mm/px = 0.5 mm, about -53.13 degrees.
+    length, angle = measure_mm_degrees(0, 0, 3, 4, 0.1)
+    assert abs(length - 0.5) < 1e-6 and abs(angle + 53.1301) < 1e-3

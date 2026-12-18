@@ -3,17 +3,35 @@
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import QEvent, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPixmap, QTransform
+from PySide6.QtCore import QEvent, QLineF, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
     QFrame,
+    QGraphicsLineItem,
     QGraphicsPixmapItem,
     QGraphicsScene,
+    QGraphicsTextItem,
     QGraphicsView,
     QLabel,
     QSizePolicy,
     QVBoxLayout,
 )
+
+
+def measure_mm_degrees(x1: float, y1: float, x2: float, y2: float, mm_per_px: float):
+    """Length in mm and angle in degrees for a ruler drag in scene pixels.
+
+    The angle follows Qt's convention: 0° to the right, positive
+    counter-clockwise, folded into (-180, 180] for a readable readout.
+    """
+
+    dx = float(x2) - float(x1)
+    dy = float(y2) - float(y1)
+    length = (dx * dx + dy * dy) ** 0.5 * float(mm_per_px)
+    angle = float(np.degrees(np.arctan2(-dy, dx)))
+    if angle > 180.0:
+        angle -= 360.0
+    return float(length), float(angle)
 
 
 def ndarray_to_qimage(array) -> QImage:
@@ -74,6 +92,8 @@ class PreviewView(QGraphicsView):
     pointer_left = Signal()
     # scene x, scene y - fired on Ctrl+click to lock/unlock the pixel probe
     probe_clicked = Signal(float, float)
+    # (length_mm, angle_deg) after a measurement drag, for the status bar
+    measured = Signal(float, float)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -112,8 +132,63 @@ class PreviewView(QGraphicsView):
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
         self._loupe = _Loupe(self.viewport())
+        # Ruler: press to set the first point, drag to the second, release to
+        # keep the reading. mm_per_px is set from the page size by the window.
+        self._measure_mode = False
+        self._mm_per_px = 25.4 / 300.0
+        self._measure_start: QPointF | None = None
+        self._measure_line = QGraphicsLineItem()
+        pen = QPen(QColor("#f0c674"))
+        pen.setWidthF(2.0)
+        self._measure_line.setPen(pen)
+        self._measure_line.setZValue(5)
+        self._measure_line.setVisible(False)
+        scene.addItem(self._measure_line)
+        self._measure_text = QGraphicsTextItem()
+        self._measure_text.setDefaultTextColor(QColor("#f0c674"))
+        self._measure_text.setZValue(6)
+        self._measure_text.setVisible(False)
+        scene.addItem(self._measure_text)
         self.horizontalScrollBar().valueChanged.connect(self._emit_view_changed)
         self.verticalScrollBar().valueChanged.connect(self._emit_view_changed)
+
+    def set_measure_mode(self, enabled: bool) -> None:
+        """Turn the ruler on. In measure mode drags draw a line instead of panning."""
+
+        self._measure_mode = bool(enabled)
+        self.setDragMode(
+            QGraphicsView.DragMode.NoDrag if self._measure_mode else QGraphicsView.DragMode.ScrollHandDrag
+        )
+        if not self._measure_mode:
+            self.clear_measurement()
+
+    def set_mm_per_pixel(self, mm_per_px: float) -> None:
+        try:
+            value = float(mm_per_px)
+            if value > 0:
+                self._mm_per_px = value
+        except (TypeError, ValueError):
+            pass
+
+    def clear_measurement(self) -> None:
+        self._measure_start = None
+        self._measure_line.setVisible(False)
+        self._measure_text.setVisible(False)
+
+    def _update_measurement(self, end: QPointF) -> None:
+        if self._measure_start is None:
+            return
+        line = QLineF(self._measure_start, end)
+        length_mm, angle = measure_mm_degrees(
+            self._measure_start.x(), self._measure_start.y(), end.x(), end.y(), self._mm_per_px
+        )
+        self._measure_line.setLine(line)
+        self._measure_line.setVisible(True)
+        text = f"{length_mm:.2f} mm  {angle:.1f}°"
+        self._measure_text.setPlainText(text)
+        self._measure_text.setPos(end + QPointF(8, -20))
+        self._measure_text.setVisible(True)
+        self.measured.emit(float(length_mm), float(angle))
 
     def zoom(self) -> float:
         return float(self.transform().m11() or self._zoom or 1.0)
@@ -220,8 +295,10 @@ class PreviewView(QGraphicsView):
         self._loupe.raise_()
 
     def hide_loupe(self) -> None:
-        if self._loupe.isVisible():
-            self._loupe.hide()
+        # Hide unconditionally: isVisible() is False while the parent window
+        # is hidden, which used to leave the loupe marked shown and let an
+        # empty white loupe reappear on paper-white areas.
+        self._loupe.hide()
 
     def fit_image(self) -> None:
         if not self._pix.isVisible() or self._pix.pixmap().isNull():
@@ -260,6 +337,11 @@ class PreviewView(QGraphicsView):
         event.accept()
 
     def mousePressEvent(self, event) -> None:
+        if self._measure_mode and event.button() == Qt.MouseButton.LeftButton:
+            self._measure_start = self.mapToScene(event.position().toPoint())
+            self._update_measurement(self._measure_start)
+            event.accept()
+            return
         # Ctrl+click locks the pixel readout; plain drags still pan the view.
         if (
             event.button() == Qt.MouseButton.LeftButton
@@ -271,6 +353,21 @@ class PreviewView(QGraphicsView):
             event.accept()
             return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._measure_mode and self._measure_start is not None:
+            self._update_measurement(self.mapToScene(event.position().toPoint()))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._measure_mode and event.button() == Qt.MouseButton.LeftButton:
+            if self._measure_start is not None:
+                self._update_measurement(self.mapToScene(event.position().toPoint()))
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def _refresh_transformation(self) -> None:
         """Switch to smooth scaling only when shrinking the image."""

@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -501,12 +502,25 @@ class MainWindow(QMainWindow):
         self.doc_warning = QLabel("")
         self.doc_warning.setObjectName("warn")
         self.doc_warning.setWordWrap(True)
+
+        # Tools panel, modelled on BitmapViewer: the common inspection actions
+        # live next to the page navigator instead of being scattered in menus.
+        tools_box = QGroupBox("工具")
+        tools = QVBoxLayout(tools_box)
+        tools.setSpacing(4)
+        nav_row = QHBoxLayout()
+        nav_row.addWidget(self.fit_button)
+        nav_row.addWidget(self.measure_button)
+        tools.addLayout(nav_row)
+        probe_hint = _hint("取样：鼠标看数值，Ctrl+点击锁定。测量：按住拖动读距离与角度。")
+        tools.addWidget(probe_hint)
         left_layout.addWidget(self.file_name)
         left_layout.addWidget(self.file_meta)
+        left_layout.addWidget(tools_box)
+        left_layout.addWidget(QLabel("页面"))
         left_layout.addWidget(self.page_list, 1)
-        left_layout.addWidget(_hint("点选页面后按查看分辨率预览。放大超过 100% 时重绘可见区域。"))
         left_layout.addWidget(self.doc_warning)
-        left.setMinimumWidth(180)
+        left.setMinimumWidth(200)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(left)
@@ -528,7 +542,9 @@ class MainWindow(QMainWindow):
         self.pixel_label = QLabel("取样：Ctrl+点击锁定")
         self.pixel_label.setObjectName("pixelProbe")
         self.pixel_label.setToolTip("光标处的分色值。Ctrl+点击锁定/解锁，便于记录或对照打样。")
-        for label in (self.zoom_label, self.mode_label, self.tac_label, self.pixel_label):
+        self.measure_label = QLabel("测量 —")
+        self.measure_label.setToolTip("用工具栏「测量」拖出标尺后，这里显示距离与角度。")
+        for label in (self.zoom_label, self.mode_label, self.tac_label, self.measure_label, self.pixel_label):
             self.statusBar().addPermanentWidget(label)
 
     def _build_menu(self) -> None:
@@ -587,7 +603,7 @@ class MainWindow(QMainWindow):
         """Three questions that set sane defaults for a common paper stock."""
 
         if not self._params:
-            self._params = default_job_params(list(self._control_names or self._PROCESS))
+            self._params = default_job_params(list(self._control_names or _PROCESS))
         dialog = QDialog(self)
         dialog.setWindowTitle("首次设置向导")
         dialog.resize(520, 360)
@@ -681,11 +697,15 @@ class MainWindow(QMainWindow):
             self.export_dpi_combo.addItem(str(value), value)
         self.export_dpi_combo.setToolTip("指定 400 或 450 时按该分辨率导出，不会再改回 300。")
         toolbar.addWidget(self.export_dpi_combo)
+        # Navigation tools are created here but placed in the left Tools panel
+        # by _build_ui, next to the page navigator (BitmapViewer-style layout).
+        self.fit_button = QPushButton("适合窗口")
+        self.measure_button = QPushButton("测量")
+        self.measure_button.setCheckable(True)
+        self.measure_button.setToolTip("标尺：在图上按住拖动测量距离与角度（毫米）。再点一次退出。")
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(spacer)
-        self.fit_button = QPushButton("适合窗口")
-        toolbar.addWidget(self.fit_button)
         self.guide_button = QPushButton("使用说明")
         self.guide_button.setToolTip("按工作流整理的使用说明与推荐参数（F1）")
         toolbar.addWidget(self.guide_button)
@@ -766,7 +786,10 @@ class MainWindow(QMainWindow):
             button.clicked.connect(lambda _checked=False, name=key: self._apply_preset(name))
             grid.addWidget(button, index // 3, index % 3)
         layout.addLayout(grid)
-        number_row = QHBoxLayout()
+        # Two compact rows plus a full-width button. A single row of two
+        # spinboxes, labels and a button overflowed the narrow toolbox panel
+        # and produced a horizontal scrollbar that hid the 应用 button.
+        number_form = _form()
         self.curve_in = QDoubleSpinBox()
         self.curve_out = QDoubleSpinBox()
         for spin in (self.curve_in, self.curve_out):
@@ -774,16 +797,15 @@ class MainWindow(QMainWindow):
             spin.setDecimals(1)
             spin.setSingleStep(0.1)
             spin.setSuffix(" %")
+            spin.setMinimumWidth(80)
         self.curve_in.setValue(50.0)
         self.curve_out.setValue(50.0)
-        self.curve_apply = QPushButton("应用")
+        number_form.addRow("输入", self.curve_in)
+        number_form.addRow("输出", self.curve_out)
+        layout.addLayout(number_form)
+        self.curve_apply = QPushButton("应用控制点")
         self.curve_apply.setToolTip("改选中的点；没有选中时，在这个输入处插入一个点。两端保持 0 和 100。")
-        number_row.addWidget(QLabel("输入"))
-        number_row.addWidget(self.curve_in, 1)
-        number_row.addWidget(QLabel("输出"))
-        number_row.addWidget(self.curve_out, 1)
-        number_row.addWidget(self.curve_apply)
-        layout.addLayout(number_row)
+        layout.addWidget(self.curve_apply)
 
     def _build_comp_page(self) -> None:
         layout = self._add_page("④ 印刷补偿 · TVI")
@@ -956,6 +978,8 @@ class MainWindow(QMainWindow):
         self.act_first_run.triggered.connect(self._show_first_run)
         self.act_intro.triggered.connect(self._show_troubleshoot)
         self.fit_button.clicked.connect(lambda _checked=False: self.preview.fit_image())
+        self.measure_button.toggled.connect(self._on_measure)
+        self.preview.measured.connect(self._on_measured)
         self.guide_button.clicked.connect(self._show_guide)
         self.preview.zoom_changed.connect(self._on_zoom)
         self.view_combo.currentIndexChanged.connect(self._on_view_changed)
@@ -1214,10 +1238,23 @@ class MainWindow(QMainWindow):
         if need_sync:
             self._sync_job_widgets()
         self._set_active(True, True)
+        self._sync_measure_scale()
         self._update_file_info()
         self._update_profile_labels()
         self.statusBar().clearMessage()
         return True
+
+    def _sync_measure_scale(self) -> None:
+        """Convert scene pixels to millimetres from the page's physical size."""
+
+        if self._image is None or self._page_points is None:
+            return
+        width_px = int(self._image.channels.shape[1])
+        if width_px <= 0:
+            return
+        width_mm = float(self._page_points[0]) / 72.0 * 25.4
+        if width_mm > 0:
+            self.preview.set_mm_per_pixel(width_mm / width_px)
 
     def _predicted_names(self, image: WorkingImage) -> list[str]:
         convert = True
@@ -2041,6 +2078,16 @@ class MainWindow(QMainWindow):
             return lpi * 8.0, True
         return native, False
 
+    def _on_measure(self, checked: bool) -> None:
+        self.preview.set_measure_mode(bool(checked))
+        if checked:
+            self.statusBar().showMessage("测量：在图上按住并拖动，读出距离与角度", 5000)
+        else:
+            self.measure_label.setText("测量 —")
+
+    def _on_measured(self, length_mm: float, angle_deg: float) -> None:
+        self.measure_label.setText(f"测量 {length_mm:.2f} mm · {angle_deg:.1f}°")
+
     def _schedule_sharp(self) -> None:
         if self._image is None or self._loading:
             return
@@ -2256,6 +2303,12 @@ class MainWindow(QMainWindow):
         if caption is None:
             return
         plate, view_x, view_y = caption
+        # A paper-white crop has no dots to inspect. Showing an empty white
+        # loupe looks like a bug, so hide it instead.
+        sample = np.asarray(rgb)
+        if sample.size and float(np.min(sample)) >= 250:
+            self.preview.hide_loupe()
+            return
         view = rgb
         if view.shape[0] > 200 or view.shape[1] > 200:
             y0 = max(0, (view.shape[0] - 200) // 2)
