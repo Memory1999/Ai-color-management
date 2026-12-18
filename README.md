@@ -1,6 +1,6 @@
 # 墨衡
 
-GitHub 仓库：**Ai搭建色彩管理**（`Memory1999/Ai搭建色彩管理`）
+GitHub 仓库：**Ai搭建色彩管理**（<https://github.com/Memory1999/Ai-color-management>，GitHub 仓库地址只允许 ASCII 字符，故 slug 用 `Ai-color-management`）
 
 墨衡是面向 macOS 的印前色彩工作站（0.2）。用它查看分色、改印版曲线、补偿网点扩大、控制总墨量，并导出 CMYK TIFF。
 
