@@ -48,8 +48,8 @@ class _Loupe(QFrame):
         self.setObjectName("loupe")
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setStyleSheet(
-            "QFrame#loupe { background: #1f1d1a; border: 1px solid #d9d3c8; }"
-            "QLabel { color: #faf9f6; background: transparent; }"
+            "QFrame#loupe { background: #1b1b1e; border: 1px solid #5b9bd5; border-radius: 4px; }"
+            "QLabel { color: #f4f2ed; background: transparent; }"
         )
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 4, 6, 6)
@@ -72,6 +72,8 @@ class PreviewView(QGraphicsView):
     # scene x, scene y, viewport x, viewport y
     pointer_moved = Signal(float, float, float, float)
     pointer_left = Signal()
+    # scene x, scene y - fired on Ctrl+click to lock/unlock the pixel probe
+    probe_clicked = Signal(float, float)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -79,6 +81,9 @@ class PreviewView(QGraphicsView):
         self.setScene(scene)
         self._pix = QGraphicsPixmapItem()
         self._pix.setVisible(False)
+        # Nearest-neighbour keeps plate pixels crisp when zoomed in; a bicubic
+        # upscale made the base image look soft before the sharp overlay arrived.
+        self._pix.setTransformationMode(Qt.TransformationMode.FastTransformation)
         scene.addItem(self._pix)
         self._overlay = QGraphicsPixmapItem()
         self._overlay.setVisible(False)
@@ -153,6 +158,7 @@ class PreviewView(QGraphicsView):
         self.clear_sharp_overlay()
         self._pix.setPixmap(QPixmap.fromImage(image))
         self._pix.setVisible(True)
+        self._refresh_transformation()
         self._text.setVisible(False)
         self.scene().setSceneRect(self._pix.boundingRect())
         if fit:
@@ -178,9 +184,11 @@ class PreviewView(QGraphicsView):
         if image.isNull():
             self.clear_sharp_overlay()
             return
+        # Keep the crop crisp at or above 1:1. Only smooth when shrinking.
+        crisp = nearest or self._zoom >= 0.98
         self._overlay.setTransformationMode(
             Qt.TransformationMode.FastTransformation
-            if nearest
+            if crisp
             else Qt.TransformationMode.SmoothTransformation
         )
         pixmap = QPixmap.fromImage(image)
@@ -246,9 +254,35 @@ class PreviewView(QGraphicsView):
         applied = target / current
         self.scale(applied, applied)
         self._zoom = self.transform().m11() or target
+        self._refresh_transformation()
         self.zoom_changed.emit(self._zoom)
         self._emit_view_changed()
         event.accept()
+
+    def mousePressEvent(self, event) -> None:
+        # Ctrl+click locks the pixel readout; plain drags still pan the view.
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+            and self._pix.isVisible()
+        ):
+            point = self.mapToScene(event.position().toPoint())
+            self.probe_clicked.emit(float(point.x()), float(point.y()))
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def _refresh_transformation(self) -> None:
+        """Switch to smooth scaling only when shrinking the image."""
+
+        mode = (
+            Qt.TransformationMode.SmoothTransformation
+            if self._zoom < 0.98
+            else Qt.TransformationMode.FastTransformation
+        )
+        self._pix.setTransformationMode(mode)
+        if self._overlay.isVisible():
+            self._overlay.setTransformationMode(mode)
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

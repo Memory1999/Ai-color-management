@@ -47,7 +47,7 @@ def _generic_cmyk_bytes():
 
 
 def test_package_version():
-    assert moheng.version == "0.2.0"
+    assert moheng.version == "0.3.0"
 
 
 def test_contract_fields():

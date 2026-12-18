@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 
 import numpy as np
 import pytest
@@ -410,3 +411,90 @@ def test_gray_axis_lut_minimises_full_lab_error():
     delta = np.sqrt(np.sum((lab_t - lab_k) ** 2, axis=1))
     assert float(np.abs(lab_t[:, 0] - lab_k[:, 0]).max()) < 1.0
     assert float(delta.max()) < 8.0
+
+
+def test_builtin_guide_covers_workflow_and_troubleshooting():
+    from moheng.ui.help_content import GUIDE, guide_as_html
+
+    blob = guide_as_html()
+    assert "色彩转换" in blob and "印刷 ICC" in blob
+    assert "GCR" in blob and "TAC" in blob and "TVI" in blob
+    assert "陷印" in blob and "加网" in blob
+    assert "颜色不对时" in blob
+    assert "锁定" in blob or "取样" in blob
+    assert len(GUIDE) >= 10
+
+
+def test_pixel_readout_percentages_and_tac():
+    import numpy as np
+    from moheng.ui.main_window import pixel_readout
+
+    channels = np.zeros((2, 2, 5), dtype=np.uint8)
+    channels[0, 0] = [255, 128, 0, 51, 200]
+    text = pixel_readout(channels, 0, 0, ["C", "M", "Y", "K", "Gold"])
+    assert "C 100%" in text and "M 50%" in text and "Y 0%" in text
+    assert "K 20%" in text and "Gold 78%" in text
+    assert "TAC 170%" in text
+
+
+def test_renderer_background_crop_cache_and_stale_token():
+    from moheng.model import WorkingImage, default_job_params
+    from moheng.ui.renderer import CropSpec, RenderManager, render_crop
+
+    channels = np.zeros((120, 120, 4), dtype=np.uint8)
+    channels[..., 0] = 40
+    channels[..., 3] = 20
+    native = WorkingImage(
+        channels=channels,
+        channel_names=["C", "M", "Y", "K"],
+        color_mode="cmyk",
+        dpi=(300.0, 300.0),
+        icc_profile=None,
+        source_path="/tmp/render.tif",
+        page_index=0,
+        page_count=1,
+        info={},
+    )
+    params = default_job_params(["C", "M", "Y", "K"])
+    spec = CropSpec(
+        doc_path="/tmp/render.tif",
+        doc_kind="tiff",
+        page_index=0,
+        native=native,
+        params=params,
+        fractions=(0.1, 0.1, 0.9, 0.9),
+        dpi=600,
+        view_mode="composite",
+        view_index=None,
+        proof_kwargs={},
+        spot_colors={},
+        angles={"C": 165.0, "M": 45.0, "Y": 0.0, "K": 105.0},
+        screen_dpi=600,
+    )
+    rgb, names, magnified = render_crop(spec)
+    assert rgb.shape == (192, 192, 3) and names == ["C", "M", "Y", "K"]
+    assert magnified is False
+
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    manager = RenderManager(app)
+    seen = []
+    manager.done.connect(lambda kind, token, image, _n, _m: seen.append((kind, token, int(image.shape[0]))))
+    first = manager.submit("sharp", spec)
+    for _ in range(100):
+        app.processEvents()
+        if seen:
+            break
+        time.sleep(0.01)
+    assert seen and seen[0][:2] == ("sharp", first)
+    # A second identical request is served from the cache immediately.
+    second = manager.submit("sharp", spec)
+    app.processEvents()
+    assert len(seen) >= 2 and seen[-1][1] == second
+    # Invalidating a kind makes an in-flight result stale without emitting it.
+    before = len(seen)
+    manager.invalidate("sharp")
+    manager.submit("sharp", spec)
+    app.processEvents()
+    assert seen[-1][1] > second

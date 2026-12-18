@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QTextBrowser,
     QSizePolicy,
     QSlider,
     QSpinBox,
@@ -60,8 +61,26 @@ from moheng.io.load import inspect_document, load_page
 from moheng.io.resample import clamp_view_dpi, resample_working, resolve_export_dpi, safe_preview_dpi
 from moheng.model import DocumentInfo, WorkingImage, default_job_params
 from moheng.ui.curve_editor import CurveEditor
+from moheng.ui.help_content import guide_as_html
 from moheng.ui.preview import PreviewView
+from moheng.ui.renderer import CropSpec, RenderManager, angles_for, cache_key, params_digest
 from moheng.ui.screening import ScreeningPanel
+
+def pixel_readout(channels, row: int, col: int, names) -> str:
+    """Format the ink values at one processed pixel as percentages plus TAC."""
+
+    arr = np.asarray(channels)
+    sample = arr[max(0, int(row)), max(0, int(col))]
+    parts: list[str] = []
+    for index, name in enumerate(names or []):
+        if index >= int(sample.shape[0]):
+            break
+        parts.append(f"{name} {int(sample[index]) / 255.0 * 100.0:.0f}%")
+    if sample.shape[0] >= 4:
+        tac = float(np.sum(sample[:4], dtype=np.float64)) / 255.0 * 100.0
+        parts.append(f"TAC {tac:.0f}%")
+    return "  ".join(parts)
+
 
 _PROCESS = ("C", "M", "Y", "K")
 _TVI_PRESETS = (
@@ -97,39 +116,62 @@ _CHANNEL_LABELS = {
     "Grey": "灰",
 }
 _STYLESHEET = """
-QWidget { font-size: 13px; }
-QToolTip { color: #1f1d1a; background: #fffdf8; border: 1px solid #d4cfc4; }
-QToolBar { spacing: 8px; padding: 2px 6px; background: #f3f1ec; border: none; }
-QStatusBar { background: #e7e2d8; }
+QWidget { font-size: 13px; color: #e7e4de; }
+QToolTip {
+    color: #f4f2ed; background: #2b2b2e; border: 1px solid #55545a;
+    padding: 3px 5px;
+}
+QMainWindow, QDialog { background: #232326; }
+QToolBar {
+    spacing: 10px; padding: 4px 8px; background: #2b2b2e;
+    border: none; border-bottom: 1px solid #3a3a3e;
+}
+QStatusBar { background: #2b2b2e; color: #b9b5ad; }
+QStatusBar QLabel { padding: 0 6px; }
+QMenuBar { background: #2b2b2e; color: #e7e4de; }
+QMenuBar::item:selected { background: #3d5a72; }
+QMenu { background: #2b2b2e; border: 1px solid #45454a; }
+QMenu::item:selected { background: #3d5a72; }
+QToolBox { background: #232326; }
 QToolBox::tab {
-    background: #e7e2d8;
-    border: 1px solid #d9d3c8;
-    padding: 6px 8px;
+    background: #2f2f33; border: 1px solid #3a3a3e;
+    border-radius: 3px; padding: 7px 9px; margin: 1px;
 }
-QToolBox::tab:selected { background: #faf9f6; font-weight: 600; color: #1f4b6e; }
-QListWidget { background: #ffffff; border: 1px solid #d9d3c8; }
-QComboBox, QSpinBox, QDoubleSpinBox {
-    background: #ffffff;
-    border: 1px solid #d0cbc2;
-    padding: 2px 4px;
-    min-height: 20px;
+QToolBox::tab:selected { background: #38536a; font-weight: 600; color: #ffffff; }
+QToolBox > QScrollArea, QScrollArea { background: #232326; border: none; }
+QListWidget {
+    background: #1b1b1e; border: 1px solid #3a3a3e;
+    alternate-background-color: #242428;
 }
+QListWidget::item:selected { background: #3d5a72; color: #ffffff; }
+QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit {
+    background: #1b1b1e; border: 1px solid #45454a;
+    border-radius: 3px; padding: 3px 5px; min-height: 20px;
+    selection-background-color: #3d5a72;
+}
+QComboBox QAbstractItemView { background: #26262a; border: 1px solid #45454a; }
 QPushButton {
-    background: #f7f4ee;
-    border: 1px solid #cfc8bc;
-    border-radius: 3px;
-    padding: 4px 8px;
+    background: #35353a; border: 1px solid #4a4a50;
+    border-radius: 3px; padding: 5px 10px;
 }
-QPushButton:hover { background: #fffdf8; }
-QPushButton:pressed { background: #e7e2d8; }
-QPushButton:disabled { color: #9a948c; }
-QSlider::groove:horizontal { height: 4px; background: #d9d3c8; border-radius: 2px; }
+QPushButton:hover { background: #414149; }
+QPushButton:pressed { background: #2b2b2e; }
+QPushButton:disabled { color: #6d6a66; }
+QCheckBox, QRadioButton { spacing: 6px; }
+QGroupBox {
+    border: 1px solid #3a3a3e; border-radius: 4px;
+    margin-top: 10px; padding-top: 6px;
+}
+QGroupBox::title { subcontrol-origin: margin; left: 8px; color: #9fc4e0; }
+QSlider::groove:horizontal { height: 4px; background: #45454a; border-radius: 2px; }
 QSlider::handle:horizontal {
-    width: 12px; margin: -5px 0; background: #1f4b6e; border-radius: 6px;
+    width: 13px; margin: -5px 0; background: #5b9bd5; border-radius: 6px;
 }
-QLabel#hint { color: #5c564e; }
-QLabel#warn { color: #9f1239; }
-QLabel#fileName { font-weight: 600; }
+QFrame { border-color: #3a3a3e; }
+QLabel#hint { color: #9a958c; }
+QLabel#warn { color: #f08c8c; }
+QLabel#fileName { font-weight: 600; color: #f4f2ed; }
+QLabel#pixelProbe { color: #8fd0a8; font-family: Menlo, Monaco, Consolas; }
 """
 
 
@@ -152,18 +194,18 @@ def apply_theme(app: QApplication | None = None) -> None:
 
 def _palette() -> QPalette:
     palette = QPalette()
-    text = QColor("#1f1d1a")
-    disabled = QColor("#8a847a")
-    palette.setColor(QPalette.ColorRole.Window, QColor("#f3f1ec"))
+    text = QColor("#e7e4de")
+    disabled = QColor("#6d6a66")
+    palette.setColor(QPalette.ColorRole.Window, QColor("#232326"))
     palette.setColor(QPalette.ColorRole.WindowText, text)
-    palette.setColor(QPalette.ColorRole.Base, QColor("#ffffff"))
-    palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#faf9f6"))
+    palette.setColor(QPalette.ColorRole.Base, QColor("#1b1b1e"))
+    palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#242428"))
     palette.setColor(QPalette.ColorRole.Text, text)
-    palette.setColor(QPalette.ColorRole.Button, QColor("#e7e2d8"))
+    palette.setColor(QPalette.ColorRole.Button, QColor("#35353a"))
     palette.setColor(QPalette.ColorRole.ButtonText, text)
-    palette.setColor(QPalette.ColorRole.Highlight, QColor("#1f4b6e"))
+    palette.setColor(QPalette.ColorRole.Highlight, QColor("#3d5a72"))
     palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
-    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#fffdf8"))
+    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#2b2b2e"))
     palette.setColor(QPalette.ColorRole.ToolTipText, text)
     palette.setColor(QPalette.ColorRole.PlaceholderText, disabled)
     palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, disabled)
@@ -390,18 +432,23 @@ class MainWindow(QMainWindow):
         self._sharp_token = 0
         self._loupe_token = 0
         self._loupe_at: tuple[float, float, float, float] | None = None
+        self._renderer = RenderManager(self)
+        self._renderer.done.connect(self._on_render_done)
+        self._renderer.failed.connect(self._on_render_failed)
+        # Pixel probe: (scene_x, scene_y) locked by Ctrl+click, else follows pointer.
+        self._probe_lock: tuple[float, float] | None = None
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(150)
         self._timer.timeout.connect(self._refresh_preview)
         self._sharp_timer = QTimer(self)
         self._sharp_timer.setSingleShot(True)
-        self._sharp_timer.setInterval(45)
-        self._sharp_timer.timeout.connect(self._update_sharp)
+        self._sharp_timer.setInterval(90)
+        self._sharp_timer.timeout.connect(self._queue_sharp)
         self._loupe_timer = QTimer(self)
         self._loupe_timer.setSingleShot(True)
-        self._loupe_timer.setInterval(40)
-        self._loupe_timer.timeout.connect(self._update_loupe)
+        self._loupe_timer.setInterval(70)
+        self._loupe_timer.timeout.connect(self._queue_loupe)
         self._build_ui()
         self._connect()
         self.setAcceptDrops(True)
@@ -418,6 +465,8 @@ class MainWindow(QMainWindow):
         self._timer.stop()
         self._sharp_timer.stop()
         self._loupe_timer.stop()
+        self._renderer.invalidate()
+        self._renderer.wait(1500)
         super().closeEvent(event)
 
     def _build_ui(self) -> None:
@@ -427,14 +476,16 @@ class MainWindow(QMainWindow):
         self.toolbox = QToolBox()
         self.toolbox.setObjectName("sideToolbox")
         self.toolbox.setMinimumWidth(300)
+        # Pages follow the prepress workflow: source → separation → plates →
+        # proof → output. See the 使用说明 dialog for the intended order.
         self._build_info_page()
-        self._build_ink_page()
-        self._build_curve_page()
-        self._build_comp_page()
-        self._build_gcr_page()
         self._build_color_page()
+        self._build_gcr_page()
+        self._build_comp_page()
+        self._build_curve_page()
         self._build_trap_page()
         self._build_screen_page()
+        self._build_ink_page()
 
         left = QWidget()
         left_layout = QVBoxLayout(left)
@@ -474,7 +525,10 @@ class MainWindow(QMainWindow):
         self.zoom_label = QLabel("缩放 —")
         self.mode_label = QLabel("色彩 —")
         self.tac_label = QLabel("最大总墨量 —")
-        for label in (self.zoom_label, self.mode_label, self.tac_label):
+        self.pixel_label = QLabel("取样：Ctrl+点击锁定")
+        self.pixel_label.setObjectName("pixelProbe")
+        self.pixel_label.setToolTip("光标处的分色值。Ctrl+点击锁定/解锁，便于记录或对照打样。")
+        for label in (self.zoom_label, self.mode_label, self.tac_label, self.pixel_label):
             self.statusBar().addPermanentWidget(label)
 
     def _build_menu(self) -> None:
@@ -488,6 +542,107 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         self.act_quit = menu.addAction("退出")
         self.act_quit.setShortcut(QKeySequence.StandardKey.Quit)
+
+        help_menu = self.menuBar().addMenu("帮助")
+        self.act_guide = help_menu.addAction("使用说明…")
+        self.act_guide.setShortcut(QKeySequence("F1"))
+        help_menu.addSeparator()
+        self.act_first_run = help_menu.addAction("首次设置向导…")
+        self.act_intro = help_menu.addAction("颜色不对？排查顺序…")
+
+    def _show_guide(self, _checked: bool = False) -> None:
+        """Open the built-in, searchable usage guide."""
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("墨衡 · 使用说明")
+        dialog.resize(760, 620)
+        layout = QVBoxLayout(dialog)
+        browser = QTextBrowser()
+        browser.setHtml(guide_as_html())
+        browser.setOpenExternalLinks(False)
+        layout.addWidget(browser)
+        close = QPushButton("关闭")
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
+        dialog.exec()
+
+    def _show_troubleshoot(self, _checked: bool = False) -> None:
+        """Show only the troubleshooting section of the guide."""
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("颜色不对？按这个顺序排查")
+        dialog.resize(680, 420)
+        layout = QVBoxLayout(dialog)
+        browser = QTextBrowser()
+        rows = guide_as_html()
+        index = rows.find("<h3>颜色不对时，按顺序排查</h3>")
+        browser.setHtml(rows[index:] if index >= 0 else rows)
+        layout.addWidget(browser)
+        close = QPushButton("知道了")
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
+        dialog.exec()
+
+    def _show_first_run(self, _checked: bool = False) -> None:
+        """Three questions that set sane defaults for a common paper stock."""
+
+        if not self._params:
+            self._params = default_job_params(list(self._control_names or self._PROCESS))
+        dialog = QDialog(self)
+        dialog.setWindowTitle("首次设置向导")
+        dialog.resize(520, 360)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(_hint("三步设定常用起点。所有参数都可以在右侧面板里再改。"))
+        form = _form()
+        paper = QComboBox()
+        paper.addItem("涂布纸 / 铜版纸", "coated")
+        paper.addItem("非涂布纸 / 胶版纸", "uncoated")
+        paper.addItem("新闻纸", "newsprint")
+        paper.addItem("先不设置，我自己调", "none")
+        form.addRow("纸张类型", paper)
+        icc_note = _hint("印刷 ICC 请向印刷厂索取，然后在「② 色彩转换 · ICC」里导入。")
+        form.addRow("印刷 ICC", icc_note)
+        intent = QComboBox()
+        intent.addItem("相对比色（推荐核对色值）", "relative")
+        intent.addItem("可感知（推荐照片）", "perceptual")
+        intent.addItem("饱和度", "saturation")
+        form.addRow("再现意图", intent)
+        layout.addLayout(form)
+        buttons = QHBoxLayout()
+        apply = QPushButton("应用这些起点")
+        cancel = QPushButton("取消")
+        buttons.addStretch(1)
+        buttons.addWidget(cancel)
+        buttons.addWidget(apply)
+        layout.addLayout(buttons)
+
+        def apply_defaults() -> None:
+            key = paper.currentData()
+            presets = {
+                "coated": (3.3, 16.0, 0.08, 0.05),
+                "uncoated": (3.1, 20.0, 0.10, 0.15),
+                "newsprint": (2.5, 26.0, 0.12, 0.20),
+            }
+            if key in presets:
+                tac, tvi_gain, gcr, trap_mm = presets[key]
+                self._params["tac_limit"] = tac
+                self._params["tvi"] = {
+                    name: tvi_curve_from_midtone(tvi_gain) for name in ("C", "M", "Y", "K")
+                }
+                self._params["gcr_strength"] = gcr
+                self._params["trap_mm"] = trap_mm
+                self._sync_job_widgets()
+                self._schedule()
+            self._params["intent"] = intent.currentData()
+            index = self.intent_combo.findData(self._params["intent"])
+            if index >= 0:
+                self.intent_combo.setCurrentIndex(index)
+            self.statusBar().showMessage("已套用纸张起点，请再导入印刷 ICC", 5000)
+            dialog.accept()
+
+        apply.clicked.connect(apply_defaults)
+        cancel.clicked.connect(dialog.reject)
+        dialog.exec()
 
     def _build_toolbar(self) -> None:
         toolbar = self.addToolBar("视图")
@@ -531,6 +686,9 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(spacer)
         self.fit_button = QPushButton("适合窗口")
         toolbar.addWidget(self.fit_button)
+        self.guide_button = QPushButton("使用说明")
+        self.guide_button.setToolTip("按工作流整理的使用说明与推荐参数（F1）")
+        toolbar.addWidget(self.guide_button)
 
     def _add_page(self, title: str) -> QVBoxLayout:
         inner = QWidget()
@@ -541,7 +699,7 @@ class MainWindow(QMainWindow):
         return layout
 
     def _build_info_page(self) -> None:
-        layout = self._add_page("文件信息")
+        layout = self._add_page("① 文件信息")
         form = _form()
         for key, title in (
             ("path", "路径"),
@@ -563,7 +721,7 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
 
     def _build_ink_page(self) -> None:
-        layout = self._add_page("油墨")
+        layout = self._add_page("⑧ 油墨统计")
         self.ink_hint = _hint("打开文件后显示油墨覆盖。")
         layout.addWidget(self.ink_hint)
         self.ink_numbers = QWidget()
@@ -587,7 +745,7 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
 
     def _build_curve_page(self) -> None:
-        layout = self._add_page("曲线")
+        layout = self._add_page("⑤ 分通道曲线")
         self.curve_channel = QComboBox()
         layout.addWidget(self.curve_channel)
         self.curve_editor = CurveEditor()
@@ -628,7 +786,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(number_row)
 
     def _build_comp_page(self) -> None:
-        layout = self._add_page("印刷补偿")
+        layout = self._add_page("④ 印刷补偿 · TVI")
         layout.addWidget(_hint("推荐起点，不是认证的印刷曲线。套用到青、品红、黄、黑之后仍可逐通道修改。"))
         self.tvi_preset = QComboBox()
         for label, gain in _TVI_PRESETS:
@@ -643,7 +801,7 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
 
     def _build_gcr_page(self) -> None:
-        layout = self._add_page("油墨优化")
+        layout = self._add_page("③ 分色 · GCR/TAC")
         layout.addWidget(_hint("替代把灰成分转入黑版，并按总墨量上限收回青、品红、黄。"))
         form = _form()
         self.gcr_strength, self.gcr_strength_value = self._make_slider(0, 100, 0)
@@ -666,7 +824,7 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
 
     def _build_color_page(self) -> None:
-        layout = self._add_page("色彩转换")
+        layout = self._add_page("② 色彩转换 · ICC")
         layout.addWidget(_hint("源描述文件和印刷描述文件需要自行导入。这里显示最近一次转换说明。"))
         source_row = QHBoxLayout()
         self.source_button = QPushButton("导入源描述文件")
@@ -727,7 +885,7 @@ class MainWindow(QMainWindow):
         self.dest_clear.clicked.connect(lambda: self._clear_profile("dest"))
 
     def _build_trap_page(self) -> None:
-        layout = self._add_page("陷印")
+        layout = self._add_page("⑥ 陷印")
         layout.addWidget(_hint("在灰成分替代之后做陷印。0 表示关闭。外扩只铺进相邻的另一种油墨，实地内部不变。"))
         form = _form()
         self.trap_width = QDoubleSpinBox()
@@ -763,7 +921,7 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
 
     def _build_screen_page(self) -> None:
-        layout = self._add_page("加网")
+        layout = self._add_page("⑦ 加网模拟")
         self.screen_panel = ScreeningPanel()
         self.halftone_hint = self.screen_panel.hint_label
         self.moire_label = self.screen_panel.moire_label
@@ -794,7 +952,11 @@ class MainWindow(QMainWindow):
         self.act_export_tiff.triggered.connect(self._export_tiff)
         self.act_export_params.triggered.connect(self._export_params)
         self.act_quit.triggered.connect(self.close)
+        self.act_guide.triggered.connect(self._show_guide)
+        self.act_first_run.triggered.connect(self._show_first_run)
+        self.act_intro.triggered.connect(self._show_troubleshoot)
         self.fit_button.clicked.connect(lambda _checked=False: self.preview.fit_image())
+        self.guide_button.clicked.connect(self._show_guide)
         self.preview.zoom_changed.connect(self._on_zoom)
         self.view_combo.currentIndexChanged.connect(self._on_view_changed)
         self.page_list.currentRowChanged.connect(self._on_page_changed)
@@ -838,6 +1000,7 @@ class MainWindow(QMainWindow):
         self.preview.view_changed.connect(self._schedule_sharp)
         self.preview.pointer_moved.connect(self._on_pointer)
         self.preview.pointer_left.connect(self._on_pointer_left)
+        self.preview.probe_clicked.connect(self._on_probe_click)
 
     def _set_active(self, has_doc: bool, has_image: bool) -> None:
         self.page_list.setEnabled(has_doc)
@@ -947,6 +1110,9 @@ class MainWindow(QMainWindow):
         self._doc = info
         self._image = None
         self._native = None
+        self._probe_lock = None
+        self._renderer.invalidate()
+        self._renderer.clear_cache()
         self._page_points = None
         self._file_dpi = None
         self._params = None
@@ -1604,6 +1770,10 @@ class MainWindow(QMainWindow):
     def _schedule(self) -> None:
         if self._image is None or self._params is None or self._loading:
             return
+        # Settings changed: cached crops are stale and in-flight renders are
+        # obsolete. Drop both so the next preview reflects the new params.
+        self._renderer.invalidate()
+        self._renderer.clear_cache()
         self._timer.start(150)
 
     def _refresh_preview(self) -> None:
@@ -1874,22 +2044,68 @@ class MainWindow(QMainWindow):
     def _schedule_sharp(self) -> None:
         if self._image is None or self._loading:
             return
-        self._sharp_timer.start(45)
+        self._sharp_timer.start()
 
     def _on_pointer(self, scene_x: float, scene_y: float, view_x: float, view_y: float) -> None:
+        self._update_pixel_readout(scene_x, scene_y)
         if self._image is None:
             self.preview.hide_loupe()
             return
         self._loupe_at = (float(scene_x), float(scene_y), float(view_x), float(view_y))
-        self._loupe_timer.start(40)
+        self._loupe_timer.start()
 
     def _on_pointer_left(self) -> None:
         self._loupe_at = None
         self._loupe_timer.stop()
         self._loupe_token += 1
         self.preview.hide_loupe()
+        if self._probe_lock is None:
+            self.pixel_label.setText("取样：Ctrl+点击锁定")
 
-    def _update_sharp(self) -> None:
+    def _on_probe_click(self, scene_x: float, scene_y: float) -> None:
+        """Ctrl+click toggles a locked readout so the value can be copied."""
+
+        if self._probe_lock is not None:
+            self._probe_lock = None
+            self.statusBar().showMessage("取样已解锁", 2000)
+        else:
+            self._probe_lock = (float(scene_x), float(scene_y))
+            self.statusBar().showMessage("取样已锁定；再按 Ctrl+点击解锁", 3000)
+        self._update_pixel_readout(scene_x, scene_y)
+
+    def _update_pixel_readout(self, scene_x: float, scene_y: float) -> None:
+        """Show C/M/Y/K (+ spots) percentages and TAC at a scene position."""
+
+        if self._probe_lock is not None:
+            scene_x, scene_y = self._probe_lock
+        processed = self._processed
+        if processed is None or getattr(processed, "ndim", 0) != 3:
+            self.pixel_label.setText("取样：请先打开 CMYK 图像")
+            return
+        size = self.preview.image_pixel_size()
+        if size is None:
+            self.pixel_label.setText("取样：—")
+            return
+        width, height = size
+        if not (0 <= scene_x <= width and 0 <= scene_y <= height):
+            self.pixel_label.setText("取样：—")
+            return
+        px = min(width - 1, max(0, int(scene_x)))
+        py = min(height - 1, max(0, int(scene_y)))
+        h = min(py, int(processed.shape[0]) - 1)
+        w = min(px, int(processed.shape[1]) - 1)
+        prefix = "锁定" if self._probe_lock is not None else "取样"
+        self.pixel_label.setText(f"{prefix} ({w},{h})  " + pixel_readout(processed, h, w, self._processed_names))
+
+    def _queue_sharp(self) -> None:
+        """Build a crop request and hand it to the background renderer.
+
+        The old version rasterised and ran the pipeline inline on the GUI thread
+        on every wheel step, so dragging a slider or zooming froze the window.
+        Heavy work now happens in ``RenderManager``; this method only computes
+        the visible fraction and submits an immutable spec.
+        """
+
         if self._busy or self._refreshing or self._image is None or self._params is None:
             return
         zoom = self.preview.zoom()
@@ -1922,31 +2138,79 @@ class MainWindow(QMainWindow):
             self.preview.clear_sharp_overlay()
             return
         target = max(view, base * max(zoom, 1.0) * max(dpr, 1.0))
-        target = min(2400.0, target)
+        target = min(9600.0, target)
         crop_w = max(1, int(round(rect.width() / base * target)))
         crop_h = max(1, int(round(rect.height() / base * target)))
-        if crop_w * crop_h > 6_000_000:
-            scale = (6_000_000 / float(crop_w * crop_h)) ** 0.5
+        if crop_w * crop_h > 24_000_000:
+            scale = (24_000_000 / float(crop_w * crop_h)) ** 0.5
             target *= scale
-        token = self._sharp_token + 1
-        self._sharp_token = token
-        try:
-            channels, names, mode = self._render_source_crop((fx0, fy0, fx1, fy1), target)
-            if token != self._sharp_token:
-                return
-            # Halftone on the whole crop stays on the preview screen; the loupe
-            # is what uses the plate dpi. Other views show the crop 1:1.
-            screen_dpi = None if self._view_mode()[0] == "halftone" else target
-            rgb, _magnified = self._compose_rgb(channels, names, screen_dpi=screen_dpi)
-        except Exception:
-            traceback.print_exc()
-            self.preview.clear_sharp_overlay()
+        self._sharp_rect = rect
+        mode, index = self._view_mode()
+        # The loupe is the plate-resolution view; the page crop stays on screen.
+        screen_dpi = None if mode == "halftone" else target
+        spec = self._make_spec((fx0, fy0, fx1, fy1), target, mode, index, screen_dpi)
+        if spec is None:
             return
-        if token != self._sharp_token:
-            return
-        self.preview.set_sharp_overlay(rgb, rect, nearest=(self._view_mode()[0] == "halftone"))
+        self._sharp_token = self._renderer.submit("sharp", spec)
 
-    def _update_loupe(self) -> None:
+    def _make_spec(self, fractions, dpi: float, mode: str, index, screen_dpi) -> CropSpec | None:
+        """Capture the GUI state a worker needs, so it never touches a widget."""
+
+        if self._doc is None or self._image is None or self._params is None:
+            return None
+        params = self._params_for_engine(dpi)
+        proof = self._proof_kwargs()
+        spot = self._spot_colors()
+        angles = self._angles_for(self._processed_names or list(self._image.channel_names))
+        try:
+            digest = hashlib.sha256(
+                repr((sorted(proof.items(), key=lambda item: str(item[0])), sorted(spot.items()))).encode(
+                    "utf-8", "replace"
+                )
+            ).hexdigest()[:16]
+        except Exception:
+            digest = params_digest(self._params)
+        return CropSpec(
+            doc_path=str(self._doc.path),
+            doc_kind=str(self._doc.kind or ""),
+            page_index=int(self._image.page_index),
+            native=self._native,
+            params=params,
+            fractions=tuple(float(value) for value in fractions),
+            dpi=float(dpi),
+            view_mode=mode,
+            view_index=index,
+            proof_kwargs=proof,
+            spot_colors=spot,
+            angles=angles,
+            screen_dpi=None if screen_dpi is None else float(screen_dpi),
+            proof_digest=digest,
+            angles_digest=params_digest({"screen_angles": angles}),
+        )
+
+    def _on_render_done(self, kind: str, token: int, rgb, names, magnified: bool) -> None:
+        if kind == "sharp":
+            if token != self._renderer.token("sharp") or self._busy or self._refreshing:
+                return
+            rect = getattr(self, "_sharp_rect", None)
+            if rect is None:
+                return
+            mode, _index = self._view_mode()
+            self.preview.set_sharp_overlay(rgb, rect, nearest=(mode == "halftone"))
+        elif kind == "loupe":
+            self._finish_loupe(token, rgb, names)
+
+    def _on_render_failed(self, kind: str, token: int, message: str) -> None:
+        if message:
+            self.statusBar().showMessage(f"局部预览失败：{message}", 4000)
+        if kind == "sharp":
+            self.preview.clear_sharp_overlay()
+        else:
+            self.preview.hide_loupe()
+
+    def _queue_loupe(self) -> None:
+        """Submit the dot loupe crop to the background renderer."""
+
         if self._loupe_at is None or self._image is None or self._params is None:
             self.preview.hide_loupe()
             return
@@ -1979,40 +2243,28 @@ class MainWindow(QMainWindow):
         fy0 = max(0.0, fy - half_mm_y / height_mm)
         fx1 = min(1.0, fx + half_mm_x / width_mm)
         fy1 = min(1.0, fy + half_mm_y / height_mm)
-        token = self._loupe_token + 1
-        self._loupe_token = token
-        try:
-            channels, names, _mode = self._render_source_crop((fx0, fy0, fx1, fy1), plate)
-            if token != self._loupe_token or self._loupe_at is None:
-                return
-            if int(channels.shape[-1]) < 4:
-                self.preview.hide_loupe()
-                return
-            rgb = simulate_halftone(
-                channels,
-                float(self._params.get("screen_lpi") or 150.0),
-                plate,
-                self._angles_for(names),
-                str(self._params.get("screen_dot") or "round-square"),
-                names,
-                downsample=False,
-                spot_colors=self._spot_colors(),
-            )
-        except Exception:
-            traceback.print_exc()
-            self.preview.hide_loupe()
+        spec = self._make_spec((fx0, fy0, fx1, fy1), plate, "halftone", None, plate)
+        if spec is None:
             return
-        if token != self._loupe_token or self._loupe_at is None:
+        self._loupe_caption = (plate, view_x, view_y)
+        self._loupe_token = self._renderer.submit("loupe", spec)
+
+    def _finish_loupe(self, token: int, rgb, names) -> None:
+        if token != self._renderer.token("loupe") or self._loupe_at is None:
             return
+        caption = getattr(self, "_loupe_caption", None)
+        if caption is None:
+            return
+        plate, view_x, view_y = caption
         view = rgb
         if view.shape[0] > 200 or view.shape[1] > 200:
             y0 = max(0, (view.shape[0] - 200) // 2)
             x0 = max(0, (view.shape[1] - 200) // 2)
             view = view[y0 : y0 + 200, x0 : x0 + 200]
-        feature = int(round(float(self._params.get("screen_feature_um") or 14)))
-        lpi = float(self._params.get("screen_lpi") or 150.0)
-        caption = f"网点  {lpi:.0f} lpi · {plate:.0f} dpi · {feature} μm"
-        self.preview.show_loupe(view, caption, view_x, view_y)
+        feature = int(round(float((self._params or {}).get("screen_feature_um") or 14)))
+        lpi = float((self._params or {}).get("screen_lpi") or 150.0)
+        text = f"网点  {lpi:.0f} lpi · {plate:.0f} dpi · {feature} μm"
+        self.preview.show_loupe(view, text, view_x, view_y)
 
     def _render_source_crop(self, fractions, dpi: float):
         """Return processed channels for a page fraction at ``dpi``."""
@@ -2051,7 +2303,7 @@ class MainWindow(QMainWindow):
         if image is None or getattr(image, "ndim", 0) != 3 or int(image.shape[-1]) < 4 or not_cmyk:
             self.ink_numbers.setVisible(False)
             self.ink_hint.setText("请先转换为 CMYK")
-            self.ink_hint.setStyleSheet("color: #9a3412;")
+            self.ink_hint.setStyleSheet("color: #f08c8c;")
             return
         try:
             cmyk = np.ascontiguousarray(image[:, :, :4])
@@ -2061,19 +2313,19 @@ class MainWindow(QMainWindow):
             traceback.print_exc()
             self.ink_numbers.setVisible(False)
             self.ink_hint.setText(f"无法统计油墨：{_err(exc)}")
-            self.ink_hint.setStyleSheet("color: #9a3412;")
+            self.ink_hint.setStyleSheet("color: #f08c8c;")
             return
         if not isinstance(stats, dict):
             self.ink_numbers.setVisible(False)
             self.ink_hint.setText("无法统计油墨。")
-            self.ink_hint.setStyleSheet("color: #9a3412;")
+            self.ink_hint.setStyleSheet("color: #f08c8c;")
             return
         means = _means_from_stats(stats)
         if means is None:
             self.ink_numbers.setVisible(False)
             keys = ", ".join(str(key) for key in stats.keys())
             self.ink_hint.setText(f"油墨统计里没有青品黄黑平均值。键：{keys}")
-            self.ink_hint.setStyleSheet("color: #9a3412;")
+            self.ink_hint.setStyleSheet("color: #f08c8c;")
             return
         self._last_stats = stats
         for key in "CMYK":
@@ -2084,39 +2336,39 @@ class MainWindow(QMainWindow):
         self._ink_values["over"].setText("—" if area is None else f"{area * 100:.2f}%")
         limit_pct = float((self._params or {}).get("tac_limit", 3.2)) * 100.0
         self.ink_hint.setText(f"以下为当前预览图的油墨覆盖。超限按总墨量 {limit_pct:.0f}% 计算。")
-        self.ink_hint.setStyleSheet("color: #5c564e;")
+        self.ink_hint.setStyleSheet("color: #9a958c;")
         self.ink_numbers.setVisible(True)
 
     def _update_convert_note(self) -> None:
         lines = _note_lines(self._notes)
         if not lines:
             self.convert_note.setText("暂无色彩转换说明。")
-            self.convert_note.setStyleSheet("color: #5c564e;")
+            self.convert_note.setStyleSheet("color: #9a958c;")
             return
         self.convert_note.setText("\n".join(lines))
         if any("未按印刷标准" in line for line in lines):
-            self.convert_note.setStyleSheet("color: #9a3412;")
+            self.convert_note.setStyleSheet("color: #f08c8c;")
         else:
-            self.convert_note.setStyleSheet("color: #1f1d1a;")
+            self.convert_note.setStyleSheet("color: #e7e4de;")
 
     def _update_moire(self) -> None:
         if not self._params:
             self.moire_label.setText("打开文件后检查网角。")
-            self.moire_label.setStyleSheet("color: #6b6560;")
+            self.moire_label.setStyleSheet("color: #9a958c;")
             return
         names = self._processed_names or self._control_names
         try:
             warnings = moire_warnings(self._angles_for(list(names)))
         except Exception as exc:
             self.moire_label.setText(f"网角检查失败：{_err(exc)}")
-            self.moire_label.setStyleSheet("color: #9f1239;")
+            self.moire_label.setStyleSheet("color: #f08c8c;")
             return
         if warnings:
             self.moire_label.setText("\n".join(str(item) for item in warnings))
-            self.moire_label.setStyleSheet("color: #9f1239;")
+            self.moire_label.setStyleSheet("color: #f08c8c;")
         else:
             self.moire_label.setText("各通道网角间距足够，未发现明显撞网。")
-            self.moire_label.setStyleSheet("color: #3f6212;")
+            self.moire_label.setStyleSheet("color: #8fd0a8;")
 
     def _update_file_info(self) -> None:
         doc = self._doc
@@ -2295,6 +2547,42 @@ class MainWindow(QMainWindow):
         self._schedule()
         self._schedule_sharp()
 
+    def _preflight_export(self) -> bool:
+        """Check the common prepress blockers before writing a plate file.
+
+        Returns False when the operator cancels after seeing the findings.
+        Findings are advisory except for a missing CMYK result, which the
+        export step itself already blocks.
+        """
+
+        issues: list[str] = []
+        params = self._params or {}
+        dest = params.get("dest_profile")
+        if not (isinstance(dest, (bytes, bytearray)) and dest):
+            issues.append("未导入印刷 ICC：导出的 CMYK 数值不代表目标印刷条件（导出时会再次确认）")
+        stats = self._last_stats or {}
+        over = _stat(stats, "area_over_limit")
+        if over is not None and float(over) > 0:
+            issues.append(f"总墨量超限面积 {float(over) * 100:.2f}%：建议回到「③ 分色 · GCR/TAC」调整")
+        names = list(self._processed_names or [])
+        if len(names) > 4:
+            issues.append(f"含 {len(names) - 4} 个专色：确认导出为多通道 TIFF，并让印厂按 InkNames 出专色版")
+        dpi = self._chosen_export_dpi()
+        if dpi < 300:
+            issues.append(f"导出分辨率 {dpi:.0f} dpi 低于常用的 300 dpi：细线和文字可能发虚")
+        if not issues:
+            return True
+        text = "导出前检查发现以下情况：\n\n" + "\n".join(f"• {item}" for item in issues)
+        text += "\n\n仍要继续导出吗？"
+        answer = QMessageBox.question(
+            self,
+            "导出前检查",
+            text,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
     def _can_export(self, image: WorkingImage, channels, info=None) -> bool:
         if not _is_cmyk_array(channels):
             return False
@@ -2334,6 +2622,8 @@ class MainWindow(QMainWindow):
                 "无法导出",
                 "导出路径与源文件相同。请换一个文件名，避免覆盖唯一的原始文件。",
             )
+            return
+        if not self._preflight_export():
             return
         self._busy = True
         wrote = False
