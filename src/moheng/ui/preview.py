@@ -1,0 +1,300 @@
+"""Zoomable preview of an RGB uint8 image, with a sharp overlay and a dot loupe."""
+
+from __future__ import annotations
+
+import numpy as np
+from PySide6.QtCore import QEvent, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPixmap, QTransform
+from PySide6.QtWidgets import (
+    QFrame,
+    QGraphicsPixmapItem,
+    QGraphicsScene,
+    QGraphicsView,
+    QLabel,
+    QSizePolicy,
+    QVBoxLayout,
+)
+
+
+def ndarray_to_qimage(array) -> QImage:
+    """Copy an RGB uint8 array into a QImage that owns its buffer."""
+    arr = np.asarray(array)
+    if arr.size == 0:
+        return QImage()
+    if arr.ndim == 2:
+        arr = np.repeat(arr[:, :, None], 3, axis=2)
+    if arr.shape[-1] >= 4:
+        arr = arr[:, :, :3]
+    if arr.ndim != 3 or arr.shape[-1] != 3:
+        raise ValueError(f"无法显示形状 {getattr(arr, 'shape', None)}")
+    if np.issubdtype(arr.dtype, np.floating):
+        peak = float(np.nanmax(arr)) if arr.size else 0.0
+        if peak <= 1.5:
+            arr = arr * 255.0
+        arr = np.clip(np.rint(arr), 0, 255).astype(np.uint8)
+    else:
+        arr = np.ascontiguousarray(arr, dtype=np.uint8)
+    arr = np.ascontiguousarray(arr, dtype=np.uint8)
+    height, width, _channels = arr.shape
+    image = QImage(arr.data, width, height, width * 3, QImage.Format.Format_RGB888)
+    return image.copy()
+
+
+class _Loupe(QFrame):
+    """Magnifier drawn in viewport coordinates. Mouse events pass through it."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("loupe")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setStyleSheet(
+            "QFrame#loupe { background: #1f1d1a; border: 1px solid #d9d3c8; }"
+            "QLabel { color: #faf9f6; background: transparent; }"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 4, 6, 6)
+        layout.setSpacing(4)
+        self.caption = QLabel("网点")
+        self.caption.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.image = QLabel()
+        self.image.setFixedSize(200, 200)
+        self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.caption)
+        layout.addWidget(self.image)
+        self.hide()
+
+
+class PreviewView(QGraphicsView):
+    """Wheel zooms around the cursor. Drag pans. zoom_changed reports the scale."""
+
+    zoom_changed = Signal(float)
+    view_changed = Signal()
+    # scene x, scene y, viewport x, viewport y
+    pointer_moved = Signal(float, float, float, float)
+    pointer_left = Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        scene = QGraphicsScene(self)
+        self.setScene(scene)
+        self._pix = QGraphicsPixmapItem()
+        self._pix.setVisible(False)
+        scene.addItem(self._pix)
+        self._overlay = QGraphicsPixmapItem()
+        self._overlay.setVisible(False)
+        self._overlay.setZValue(2)
+        scene.addItem(self._overlay)
+        self._text = scene.addText("")
+        self._text.setDefaultTextColor(QColor("#f3f1ec"))
+        font = self.font()
+        font.setPixelSize(14)
+        self._text.setFont(font)
+        self._text.setVisible(False)
+        self._zoom = 1.0
+        self._needs_fit = False
+        canvas = QColor("#3a3a3a")
+        self.setBackgroundBrush(canvas)
+        scene.setBackgroundBrush(canvas)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMinimumSize(240, 240)
+        self.setFocusPolicy(Qt.FocusPolicy.WheelFocus)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self._loupe = _Loupe(self.viewport())
+        self.horizontalScrollBar().valueChanged.connect(self._emit_view_changed)
+        self.verticalScrollBar().valueChanged.connect(self._emit_view_changed)
+
+    def zoom(self) -> float:
+        return float(self.transform().m11() or self._zoom or 1.0)
+
+    def image_pixel_size(self) -> tuple[int, int] | None:
+        if not self._pix.isVisible() or self._pix.pixmap().isNull():
+            return None
+        pix = self._pix.pixmap()
+        return int(pix.width()), int(pix.height())
+
+    def visible_image_rect(self) -> QRectF | None:
+        """Visible part of the base image, in scene pixels (the base raster)."""
+
+        if not self._pix.isVisible() or self._pix.pixmap().isNull():
+            return None
+        visible = self.mapToScene(self.viewport().rect()).boundingRect()
+        image = self._pix.sceneBoundingRect()
+        rect = visible.intersected(image)
+        if rect.isEmpty() or rect.width() < 1 or rect.height() < 1:
+            return None
+        return rect
+
+    def set_message(self, text: str) -> None:
+        self.clear_sharp_overlay()
+        self.hide_loupe()
+        self._pix.setVisible(False)
+        self._text.setPlainText(text)
+        self._text.setVisible(True)
+        bounds = self._text.boundingRect().adjusted(-16, -16, 16, 16)
+        self.scene().setSceneRect(bounds)
+        self.resetTransform()
+        self._zoom = 1.0
+        self._needs_fit = False
+        self.centerOn(self._text)
+        self.zoom_changed.emit(self._zoom)
+
+    def set_image(self, rgb, *, fit: bool = False) -> None:
+        image = ndarray_to_qimage(rgb)
+        if image.isNull():
+            self.set_message("没有可显示的图像")
+            return
+        self.clear_sharp_overlay()
+        self._pix.setPixmap(QPixmap.fromImage(image))
+        self._pix.setVisible(True)
+        self._text.setVisible(False)
+        self.scene().setSceneRect(self._pix.boundingRect())
+        if fit:
+            self._needs_fit = True
+            self._fit_if_possible()
+
+    def clear_sharp_overlay(self) -> None:
+        self._overlay.setVisible(False)
+        self._overlay.setPixmap(QPixmap())
+
+    def set_sharp_overlay(self, rgb, scene_rect: QRectF, *, nearest: bool = False) -> None:
+        """Place a crop so its pixels cover ``scene_rect``.
+
+        The view transform is left alone. The item is scaled by the inverse of
+        the extra resolution, which puts those pixels 1:1 on screen when the
+        crop was rendered at ``base_dpi * zoom``.
+        """
+
+        if scene_rect is None or scene_rect.width() < 1 or scene_rect.height() < 1:
+            self.clear_sharp_overlay()
+            return
+        image = ndarray_to_qimage(rgb)
+        if image.isNull():
+            self.clear_sharp_overlay()
+            return
+        self._overlay.setTransformationMode(
+            Qt.TransformationMode.FastTransformation
+            if nearest
+            else Qt.TransformationMode.SmoothTransformation
+        )
+        pixmap = QPixmap.fromImage(image)
+        self._overlay.setPixmap(pixmap)
+        self._overlay.setPos(scene_rect.topLeft())
+        sx = scene_rect.width() / max(1, pixmap.width())
+        sy = scene_rect.height() / max(1, pixmap.height())
+        self._overlay.setTransform(QTransform.fromScale(sx, sy))
+        self._overlay.setVisible(True)
+
+    def show_loupe(self, rgb, text: str, viewport_x: float, viewport_y: float) -> None:
+        image = ndarray_to_qimage(rgb)
+        if image.isNull():
+            self.hide_loupe()
+            return
+        pixmap = QPixmap.fromImage(image)
+        if pixmap.width() != 200 or pixmap.height() != 200:
+            pixmap = pixmap.scaled(
+                200,
+                200,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.FastTransformation,
+            )
+        self._loupe.image.setPixmap(pixmap)
+        self._loupe.caption.setText(text or "网点")
+        self._loupe.adjustSize()
+        self._place_loupe(viewport_x, viewport_y)
+        self._loupe.show()
+        self._loupe.raise_()
+
+    def hide_loupe(self) -> None:
+        if self._loupe.isVisible():
+            self._loupe.hide()
+
+    def fit_image(self) -> None:
+        if not self._pix.isVisible() or self._pix.pixmap().isNull():
+            return
+        self._needs_fit = True
+        self._fit_if_possible()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._needs_fit:
+            self._fit_if_possible()
+        self._emit_view_changed()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._needs_fit:
+            self._fit_if_possible()
+
+    def wheelEvent(self, event) -> None:
+        if not self._pix.isVisible() or self._pix.pixmap().isNull():
+            event.ignore()
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            event.ignore()
+            return
+        factor = 1.15 if delta > 0 else 1.0 / 1.15
+        current = self.transform().m11() or 1.0
+        target = min(32.0, max(0.05, current * factor))
+        applied = target / current
+        self.scale(applied, applied)
+        self._zoom = self.transform().m11() or target
+        self.zoom_changed.emit(self._zoom)
+        self._emit_view_changed()
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.fit_image()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def viewportEvent(self, event):
+        etype = event.type()
+        if etype == QEvent.Type.MouseMove and self._pix.isVisible():
+            pos = event.position()
+            point = pos.toPoint()
+            scene = self.mapToScene(point)
+            self.pointer_moved.emit(float(scene.x()), float(scene.y()), float(point.x()), float(point.y()))
+        elif etype == QEvent.Type.Leave:
+            self.pointer_left.emit()
+        return super().viewportEvent(event)
+
+    def _fit_if_possible(self) -> None:
+        if not self._needs_fit or not self._pix.isVisible():
+            return
+        if self.viewport().width() < 40 or self.viewport().height() < 40:
+            return
+        self.resetTransform()
+        self.fitInView(self._pix, Qt.AspectRatioMode.KeepAspectRatio)
+        self._zoom = self.transform().m11() or 1.0
+        self._needs_fit = False
+        self.zoom_changed.emit(self._zoom)
+        self._emit_view_changed()
+
+    def _emit_view_changed(self, *_args) -> None:
+        self.view_changed.emit()
+
+    def _place_loupe(self, viewport_x: float, viewport_y: float) -> None:
+        width = self._loupe.sizeHint().width()
+        height = self._loupe.sizeHint().height()
+        view_w = self.viewport().width()
+        view_h = self.viewport().height()
+        x = int(viewport_x) + 18
+        y = int(viewport_y) + 18
+        if x + width > view_w - 4:
+            x = int(viewport_x) - width - 18
+        if y + height > view_h - 4:
+            y = int(viewport_y) - height - 18
+        x = max(4, min(x, max(4, view_w - width - 4)))
+        y = max(4, min(y, max(4, view_h - height - 4)))
+        self._loupe.move(x, y)
+        self._loupe.resize(width, height)

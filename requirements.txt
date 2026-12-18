@@ -1,0 +1,8 @@
+numpy
+Pillow
+PySide6
+psd-tools
+pikepdf
+pyobjc-framework-Quartz
+pyobjc-framework-Cocoa
+pytest
