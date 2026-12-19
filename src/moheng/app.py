@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 
-from PySide6.QtCore import QEvent
+from PySide6.QtCore import QEvent, QSettings, QTimer
 from PySide6.QtWidgets import QApplication
 
 
@@ -44,6 +44,14 @@ def run() -> int:
         app._window = window
     window.show()
     _bring_forward(window)
+    # First-run wizard (F1): offer the three-question paper setup once.
+    settings = QSettings()
+    if not settings.value("moheng/first_run_done", False, type=bool):
+        def _offer_wizard() -> None:
+            window._show_first_run()
+            settings.setValue("moheng/first_run_done", True)
+
+        QTimer.singleShot(400, _offer_wizard)
     if isinstance(app, MohengApplication):
         pending = list(app._pending)
         app._pending.clear()

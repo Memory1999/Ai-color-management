@@ -236,7 +236,9 @@ def test_pdf_cmyk_rect_and_metadata(tmp_path):
         expected = np.array([0.1, 0.2, 0.3, 0.4]) * 255.0
         assert np.max(np.abs(center.astype(np.float64) - expected)) <= 15
         if shutil.which("gs"):
-            assert loaded.info.get("engine") == "ghostscript"
+            # tiffsep 分版路径返回 "ghostscript-tiffsep"，旧渲染路径返回
+            # "ghostscript"；两者都表明真实走的是 gs 引擎而非 Quartz 回退。
+            assert (loaded.info.get("engine") or "").startswith("ghostscript")
     else:
         assert loaded.color_mode == "rgb"
         assert loaded.info.get("render") == "rgb-fallback"

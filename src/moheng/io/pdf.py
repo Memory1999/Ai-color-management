@@ -25,6 +25,23 @@ RGB_FALLBACK_WARNING = (
     "PDF 已按 RGB 渲染后再转四色，油墨数值是转换结果，不是文件内原始分色"
 )
 
+
+def find_ghostscript() -> str | None:
+    """Locate gs even when launched from Finder without a shell PATH.
+
+    A GUI app does not inherit the Homebrew PATH that a terminal has, so
+    ``shutil.which("gs")`` alone silently falls back to Quartz and merges
+    spot inks into the process plates. Probe the standard Homebrew prefixes.
+    """
+
+    found = shutil.which("gs")
+    if found:
+        return found
+    for candidate in ("/opt/homebrew/bin/gs", "/usr/local/bin/gs"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
 _SKIP_KEYS = {
     "/Parent",
     "/Kids",
@@ -163,7 +180,7 @@ def _rasterize(
     output_profile=None,
     spot_names=None,
 ):
-    gs = shutil.which("gs")
+    gs = find_ghostscript()
     spots = [str(name) for name in (spot_names or []) if str(name).strip()]
     if gs:
         if spots:

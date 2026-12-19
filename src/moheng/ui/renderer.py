@@ -17,6 +17,7 @@ import hashlib
 import traceback
 from collections import OrderedDict
 from dataclasses import dataclass
+from threading import Lock
 
 import numpy as np
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
@@ -28,7 +29,9 @@ from moheng.io.load import load_page
 from moheng.io.resample import resample_working
 from moheng.model import WorkingImage
 
-_CACHE_LIMIT = 6
+# A 200x200 loupe is tiny but a full-viewport sharp crop can be several MB.
+# Counting entries let a handful of big crops exceed 400 MB. Bound by bytes.
+_CACHE_BYTES = 256 * 1024 * 1024
 _DIGEST_KEYS = (
     "convert",
     "intent",
@@ -205,6 +208,15 @@ def render_crop(spec: CropSpec) -> tuple[np.ndarray, list[str], bool]:
     return rgb, names, bool(magnified)
 
 
+def run_pipeline_job(
+    channels: np.ndarray, channel_names: list[str], color_mode: str, params: dict
+) -> tuple[np.ndarray, dict]:
+    """Run the full ink pipeline on a worker; returns processed channels + info."""
+
+    out, info = apply_pipeline(channels, list(channel_names), color_mode, params)
+    return out, info if isinstance(info, dict) else {"notes": [] if info is None else [str(info)]}
+
+
 def compose_crop(
     spec: CropSpec, channels: np.ndarray, names: list[str]
 ) -> tuple[np.ndarray, bool]:
@@ -250,17 +262,24 @@ def compose_crop(
 class _WorkerSignals(QObject):
     done = Signal(str, int, object, object, bool)
     failed = Signal(str, int, str)
+    job_done = Signal(int, object, object)
 
 
 class _RenderTask(QRunnable):
-    def __init__(self, kind: str, token: int, spec: CropSpec, signals: _WorkerSignals) -> None:
+    def __init__(self, kind: str, token: int, spec: CropSpec, signals: _WorkerSignals, is_current) -> None:
         super().__init__()
         self.kind = kind
         self.token = token
         self.spec = spec
         self.signals = signals
+        self._is_current = is_current
 
     def run(self) -> None:  # pragma: no cover - exercised in GUI smoke tests
+        # Drop superseded work before it burns CPU. During a drag many renders
+        # are queued; without this check all of them still run and only their
+        # results are discarded at the end.
+        if not self._is_current(self.kind, self.token):
+            return
         try:
             rgb, names, magnified = render_crop(self.spec)
         except Exception as exc:
@@ -269,31 +288,63 @@ class _RenderTask(QRunnable):
         self.signals.done.emit(self.kind, self.token, rgb, names, bool(magnified))
 
 
+class _JobTask(QRunnable):
+    """Run a pipeline job that returns (channels, info) to the GUI thread."""
+
+    def __init__(self, token: int, fn, signals, is_current) -> None:
+        super().__init__()
+        self.token = token
+        self._fn = fn
+        self.signals = signals
+        self._is_current = is_current
+
+    def run(self) -> None:  # pragma: no cover - exercised in GUI smoke tests
+        if not self._is_current("proxy", self.token):
+            return
+        try:
+            channels, info = self._fn()
+        except Exception as exc:
+            self.signals.failed.emit("proxy", self.token, str(exc))
+            return
+        self.signals.job_done.emit(self.token, channels, info)
+
+
 class RenderManager(QObject):
     """Dispatch crop renders to a small thread pool and cache RGB results."""
 
     done = Signal(str, int, object, object, bool)
     failed = Signal(str, int, str)
+    # Generic pipeline job: (token, channels, info)
+    job_done = Signal(int, object, object)
 
     def __init__(self, parent=None, max_threads: int = 2) -> None:
         super().__init__(parent)
         self._signals = _WorkerSignals(self)
         self._signals.done.connect(self._on_done)
         self._signals.failed.connect(self._on_failed)
+        self._signals.job_done.connect(self._on_job_done)
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(max(1, int(max_threads)))
         self._tokens: dict[str, int] = {}
         self._cache: OrderedDict[tuple, tuple] = OrderedDict()
         self._pending_keys: dict[tuple[str, int], tuple] = {}
+        self._cache_bytes = 0
+        self._lock = Lock()
 
     def token(self, kind: str) -> int:
-        return int(self._tokens.get(kind, 0))
+        with self._lock:
+            return int(self._tokens.get(kind, 0))
+
+    def _is_current(self, kind: str, token: int) -> bool:
+        with self._lock:
+            return token == int(self._tokens.get(kind, 0))
 
     def submit(self, kind: str, spec: CropSpec) -> int:
         """Start a render and return its token; older tokens become stale."""
 
-        token = int(self._tokens.get(kind, 0)) + 1
-        self._tokens[kind] = token
+        with self._lock:
+            token = int(self._tokens.get(kind, 0)) + 1
+            self._tokens[kind] = token
         key = cache_key(spec)
         cached = self._cache.get(key)
         if cached is not None:
@@ -301,41 +352,78 @@ class RenderManager(QObject):
             rgb, names, magnified = cached
             self.done.emit(kind, token, rgb, names, bool(magnified))
             return token
-        self._pending_keys[(kind, token)] = key
-        self._pool.start(_RenderTask(kind, token, spec, self._signals))
+        with self._lock:
+            self._pending_keys[(kind, token)] = key
+        self._pool.start(_RenderTask(kind, token, spec, self._signals, self._is_current))
         return token
+
+    def submit_job(self, fn) -> int:
+        """Run an arbitrary pipeline callable off the GUI thread.
+
+        Returns a token; only the latest job's result is delivered.
+        """
+
+        with self._lock:
+            token = int(self._tokens.get("proxy", 0)) + 1
+            self._tokens["proxy"] = token
+        self._pool.start(_JobTask(token, fn, self._signals, self._is_current))
+        return token
+
+    def _on_job_done(self, token: int, channels, info) -> None:
+        with self._lock:
+            current = token == int(self._tokens.get("proxy", 0))
+        if not current:
+            return
+        self.job_done.emit(token, channels, info)
 
     def invalidate(self, kind: str | None = None) -> None:
         """Advance the token without rendering, so in-flight work is discarded."""
 
-        if kind is None:
-            for name in ("sharp", "loupe"):
-                self._tokens[name] = int(self._tokens.get(name, 0)) + 1
-        else:
-            self._tokens[kind] = int(self._tokens.get(kind, 0)) + 1
+        with self._lock:
+            if kind is None:
+                for name in ("sharp", "loupe", "proxy"):
+                    self._tokens[name] = int(self._tokens.get(name, 0)) + 1
+            else:
+                self._tokens[kind] = int(self._tokens.get(kind, 0)) + 1
+            # A superseded task can never deliver now; drop its pending key so
+            # the map does not grow during a long drag.
+            stale = [k for k in self._pending_keys if kind is None or k[0] == kind]
+            for k in stale:
+                self._pending_keys.pop(k, None)
 
     def clear_cache(self) -> None:
         self._cache.clear()
+        self._cache_bytes = 0
 
     def wait(self, msecs: int = 2000) -> None:
         self._pool.waitForDone(msecs)
 
     def _remember(self, key: tuple, result: tuple) -> None:
+        rgb = result[0]
+        size = int(getattr(rgb, "nbytes", 0))
+        if size > _CACHE_BYTES:
+            return  # a single oversized crop would evict everything else
         self._cache[key] = result
         self._cache.move_to_end(key)
-        while len(self._cache) > _CACHE_LIMIT:
-            self._cache.popitem(last=False)
+        self._cache_bytes += size
+        while self._cache_bytes > _CACHE_BYTES and self._cache:
+            _old_key, old = self._cache.popitem(last=False)
+            self._cache_bytes -= int(getattr(old[0], "nbytes", 0))
 
     def _on_done(self, kind: str, token: int, rgb, names, magnified: bool) -> None:
-        key = self._pending_keys.pop((kind, token), None)
-        if token != int(self._tokens.get(kind, 0)):
+        with self._lock:
+            key = self._pending_keys.pop((kind, token), None)
+            current = token == int(self._tokens.get(kind, 0))
+        if not current:
             return
         if key is not None:
             self._remember(key, (rgb, names, bool(magnified)))
         self.done.emit(kind, token, rgb, names, bool(magnified))
 
     def _on_failed(self, kind: str, token: int, message: str) -> None:
-        self._pending_keys.pop((kind, token), None)
-        if token != int(self._tokens.get(kind, 0)):
+        with self._lock:
+            self._pending_keys.pop((kind, token), None)
+            current = token == int(self._tokens.get(kind, 0))
+        if not current:
             return
         self.failed.emit(kind, token, message)

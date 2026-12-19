@@ -553,3 +553,57 @@ def test_measure_ruler_length_and_angle():
     # 3-4-5 triangle at 0.1 mm/px = 0.5 mm, about -53.13 degrees.
     length, angle = measure_mm_degrees(0, 0, 3, 4, 0.1)
     assert abs(length - 0.5) < 1e-6 and abs(angle + 53.1301) < 1e-3
+
+
+def test_renderer_cache_is_bounded_by_bytes_and_invalidate_clears_pending():
+    from PySide6.QtWidgets import QApplication
+    from moheng.ui.renderer import RenderManager
+
+    app = QApplication.instance() or QApplication([])
+    manager = RenderManager(app)
+    # 8 MB budget, three 4 MB results -> at most two retained.
+    manager._CACHE_BYTES = 8 * 1024 * 1024 if hasattr(manager, "_CACHE_BYTES") else None
+    import moheng.ui.renderer as renderer
+
+    original = renderer._CACHE_BYTES
+    renderer._CACHE_BYTES = 8 * 1024 * 1024
+    try:
+        manager._cache.clear()
+        manager._cache_bytes = 0
+        blob = np.zeros((1024, 1024, 4), dtype=np.uint8)  # 4 MB
+        for i in range(3):
+            manager._remember((i,), (blob, ["C", "M", "Y", "K"], False))
+        assert len(manager._cache) == 2
+        assert manager._cache_bytes <= 8 * 1024 * 1024
+    finally:
+        renderer._CACHE_BYTES = original
+    # invalidate drops pending keys so the map cannot grow during a drag.
+    manager._pending_keys[("sharp", 99)] = ("k",)
+    manager.invalidate("sharp")
+    assert ("sharp", 99) not in manager._pending_keys
+
+
+def test_find_ghostscript_falls_back_to_homebrew_paths(monkeypatch):
+    from moheng.io.pdf import find_ghostscript
+
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    found = find_ghostscript()
+    # On this machine gs lives under Homebrew; without PATH it must still be
+    # found, otherwise a Finder-launched app silently merges spot plates.
+    assert found in ("/opt/homebrew/bin/gs", "/usr/local/bin/gs")
+
+
+def test_preset_roundtrip_preserves_icc_bytes():
+    import json
+    from PySide6.QtWidgets import QApplication
+    from moheng.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    w = MainWindow()
+    params = {"tac_limit": 3.3, "intent": "relative", "dest_profile": b"\x00ICC\xffbytes"}
+    encoded = w._encode_params(params)
+    blob = json.dumps(encoded, ensure_ascii=False)
+    decoded = w._decode_params(json.loads(blob))
+    assert decoded["tac_limit"] == 3.3 and decoded["intent"] == "relative"
+    assert decoded["dest_profile"] == b"\x00ICC\xffbytes"
+    w.close()

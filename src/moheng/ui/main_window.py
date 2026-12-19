@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
@@ -17,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtCore import QEvent, QSettings, Qt, QTimer
 from PySide6.QtGui import QColor, QFontDatabase, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QApplication,
@@ -30,6 +31,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QGridLayout,
+    QInputDialog,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -64,7 +66,14 @@ from moheng.model import DocumentInfo, WorkingImage, default_job_params
 from moheng.ui.curve_editor import CurveEditor
 from moheng.ui.help_content import guide_as_html
 from moheng.ui.preview import PreviewView
-from moheng.ui.renderer import CropSpec, RenderManager, angles_for, cache_key, params_digest
+from moheng.ui.renderer import (
+    CropSpec,
+    RenderManager,
+    angles_for,
+    cache_key,
+    params_digest,
+    run_pipeline_job,
+)
 from moheng.ui.screening import ScreeningPanel
 
 def pixel_readout(channels, row: int, col: int, names) -> str:
@@ -436,6 +445,9 @@ class MainWindow(QMainWindow):
         self._renderer = RenderManager(self)
         self._renderer.done.connect(self._on_render_done)
         self._renderer.failed.connect(self._on_render_failed)
+        self._renderer.job_done.connect(self._on_pipeline_done)
+        self._proxy_token = 0
+        self._slider_held = False
         # Pixel probe: (scene_x, scene_y) locked by Ctrl+click, else follows pointer.
         self._probe_lock: tuple[float, float] | None = None
         self._timer = QTimer(self)
@@ -469,6 +481,47 @@ class MainWindow(QMainWindow):
         self._renderer.invalidate()
         self._renderer.wait(1500)
         super().closeEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        # Single-key view switching (F5): 0 composite, 1-4 plates, T total ink,
+        # H halftone. Ignored while typing in a spinbox or combo editor.
+        focus = self.focusWidget()
+        # Only suppress shortcuts while actually typing text/numbers. A
+        # combobox with a non-editable line edit should still allow them.
+        typing = isinstance(focus, QDoubleSpinBox) or isinstance(focus, QSpinBox)
+        if isinstance(focus, QComboBox):
+            line_edit = focus.lineEdit()
+            typing = bool(line_edit is not None and line_edit.isReadOnly() is False and focus.isEditable())
+        if typing:
+            super().keyPressEvent(event)
+            return
+        text = event.text().lower()
+        code = event.key()
+        # Use the key code so shortcuts work regardless of how the event was
+        # synthesized; text() is empty for some modifier-only events.
+        key = text
+        if not key and Qt.Key.Key_0 <= code <= Qt.Key.Key_4:
+            key = chr(ord("0") + (code - Qt.Key.Key_0))
+        if not key and code == Qt.Key.Key_T:
+            key = "t"
+        if not key and code == Qt.Key.Key_H:
+            key = "h"
+        target = None
+        if key == "0":
+            target = "composite"
+        elif key in ("1", "2", "3", "4"):
+            target = f"sep:{int(key) - 1}"
+        elif key == "t":
+            target = "tac"
+        elif key == "h":
+            target = "halftone"
+        if target is not None:
+            index = self.view_combo.findData(target)
+            if index >= 0:
+                self.view_combo.setCurrentIndex(index)
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def _build_ui(self) -> None:
         self._build_menu()
@@ -541,7 +594,8 @@ class MainWindow(QMainWindow):
         self.tac_label = QLabel("最大总墨量 —")
         self.pixel_label = QLabel("取样：Ctrl+点击锁定")
         self.pixel_label.setObjectName("pixelProbe")
-        self.pixel_label.setToolTip("光标处的分色值。Ctrl+点击锁定/解锁，便于记录或对照打样。")
+        self.pixel_label.setToolTip("光标处的分色值。Ctrl+点击锁定/解锁；文字可选中复制。")
+        self.pixel_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.measure_label = QLabel("测量 —")
         self.measure_label.setToolTip("用工具栏「测量」拖出标尺后，这里显示距离与角度。")
         for label in (self.zoom_label, self.mode_label, self.tac_label, self.measure_label, self.pixel_label):
@@ -598,6 +652,74 @@ class MainWindow(QMainWindow):
         close.clicked.connect(dialog.accept)
         layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
         dialog.exec()
+
+    def _preset_settings(self) -> QSettings:
+        return QSettings()
+
+    def _encode_params(self, params: dict) -> dict:
+        """Make ICC bytes JSON-safe for preset storage."""
+
+        out = {}
+        for key, value in (params or {}).items():
+            if isinstance(value, (bytes, bytearray)):
+                out[key] = {"__b64__": base64.b64encode(bytes(value)).decode("ascii")}
+            else:
+                out[key] = value
+        return out
+
+    def _decode_params(self, data: dict) -> dict:
+        out = {}
+        for key, value in (data or {}).items():
+            if isinstance(value, dict) and "__b64__" in value:
+                try:
+                    out[key] = base64.b64decode(value["__b64__"])
+                except Exception:
+                    continue
+            else:
+                out[key] = value
+        return out
+
+    def _save_preset(self, _checked: bool = False) -> None:
+        if not self._params:
+            QMessageBox.information(self, "保存预设", "请先打开一个文件。")
+            return
+        settings = self._preset_settings()
+        names = [str(n) for n in (settings.value("moheng/preset_names", []) or [])]
+        name, ok = QInputDialog.getItem(
+            self, "保存预设", "预设名称：", names, 0, True
+        )
+        if not ok or not name.strip():
+            return
+        name = name.strip()
+        payload = json.dumps(self._encode_params(self._params), ensure_ascii=False)
+        settings.setValue(f"moheng/preset/{name}", payload)
+        if name not in names:
+            names.append(name)
+            settings.setValue("moheng/preset_names", names)
+        self.statusBar().showMessage(f"预设「{name}」已保存", 3000)
+
+    def _load_preset(self, _checked: bool = False) -> None:
+        settings = self._preset_settings()
+        names = [str(n) for n in (settings.value("moheng/preset_names", []) or [])]
+        if not names:
+            QMessageBox.information(self, "套用预设", "还没有保存过预设。")
+            return
+        name, ok = QInputDialog.getItem(self, "套用预设", "选择预设：", names, 0, False)
+        if not ok:
+            return
+        raw = settings.value(f"moheng/preset/{name}", "")
+        try:
+            decoded = self._decode_params(json.loads(str(raw)))
+        except Exception as exc:
+            QMessageBox.warning(self, "套用预设", f"预设读取失败：{_err(exc)}")
+            return
+        if self._params is None:
+            self._params = decoded
+        else:
+            self._params.update(decoded)
+        self._sync_job_widgets()
+        self._schedule()
+        self.statusBar().showMessage(f"已套用预设「{name}」", 3000)
 
     def _show_first_run(self, _checked: bool = False) -> None:
         """Three questions that set sane defaults for a common paper stock."""
@@ -706,6 +828,21 @@ class MainWindow(QMainWindow):
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(spacer)
+        # Persistent ICC warning: a missing output profile is the single most
+        # common cause of wrong color. Clicking it jumps to the import dialog.
+        self.icc_status = QPushButton("⚠ 未导入印刷 ICC")
+        self.icc_status.setObjectName("iccWarn")
+        self.icc_status.setToolTip("未导入印刷描述文件，分色不代表目标印刷条件。点击导入。")
+        self.icc_status.clicked.connect(lambda: self._import_profile("dest"))
+        toolbar.addWidget(self.icc_status)
+        self.preset_button = QPushButton("保存预设")
+        self.preset_button.setToolTip("把当前参数存成命名预设，换文件后可一键套用")
+        self.preset_button.clicked.connect(self._save_preset)
+        toolbar.addWidget(self.preset_button)
+        self.load_preset_button = QPushButton("套用预设")
+        self.load_preset_button.setToolTip("载入之前保存的参数预设")
+        self.load_preset_button.clicked.connect(self._load_preset)
+        toolbar.addWidget(self.load_preset_button)
         self.guide_button = QPushButton("使用说明")
         self.guide_button.setToolTip("按工作流整理的使用说明与推荐参数（F1）")
         toolbar.addWidget(self.guide_button)
@@ -986,6 +1123,9 @@ class MainWindow(QMainWindow):
         self.page_list.currentRowChanged.connect(self._on_page_changed)
         self.curve_channel.currentIndexChanged.connect(self._on_curve_channel)
         self.curve_editor.points_changed.connect(self._on_curve_points)
+        for slider in (self.gcr_strength, self.gcr_start, self.gcr_width):
+            slider.sliderPressed.connect(self._on_slider_pressed)
+            slider.sliderReleased.connect(self._on_slider_released)
         self.gcr_strength.valueChanged.connect(
             lambda value: self._on_unit("gcr_strength", value, self.gcr_strength_value)
         )
@@ -1804,6 +1944,13 @@ class MainWindow(QMainWindow):
         self.zoom_label.setText(f"缩放 {scale * 100:.0f}%")
         self._schedule_sharp()
 
+    def _on_slider_pressed(self) -> None:
+        self._slider_held = True
+
+    def _on_slider_released(self) -> None:
+        self._slider_held = False
+        self._schedule()  # full recompute as soon as the drag ends
+
     def _schedule(self) -> None:
         if self._image is None or self._params is None or self._loading:
             return
@@ -1811,7 +1958,10 @@ class MainWindow(QMainWindow):
         # obsolete. Drop both so the next preview reflects the new params.
         self._renderer.invalidate()
         self._renderer.clear_cache()
-        self._timer.start(150)
+        # While a slider is held, debounce longer so dragging does not fire a
+        # full pipeline on every intermediate value; release triggers a fresh
+        # schedule immediately.
+        self._timer.start(450 if self._slider_held else 150)
 
     def _refresh_preview(self) -> None:
         if self._busy:
@@ -1831,21 +1981,32 @@ class MainWindow(QMainWindow):
             self._refreshing = False
 
     def _refresh_body(self) -> None:
+        """Run the ink pipeline off the GUI thread so sliders stay responsive."""
+
         assert self._image is not None and self._params is not None
         if self._proxy_channels is None:
             self._proxy_channels = self._image.channels
-        channels, info = apply_pipeline(
-            self._proxy_channels,
-            list(self._image.channel_names),
-            self._image.color_mode,
-            self._params_for_engine(self._base_dpi),
+        # Snapshot everything the worker needs; it never touches a widget.
+        channels = self._proxy_channels
+        names = list(self._image.channel_names)
+        mode = self._image.color_mode
+        params = self._params_for_engine(self._base_dpi)
+        self.statusBar().showMessage("正在计算预览…", 800)
+        self._proxy_token = self._renderer.submit_job(
+            lambda: run_pipeline_job(channels, names, mode, params)
         )
+
+    def _on_pipeline_done(self, token: int, channels, info) -> None:
+        """Apply a finished pipeline result on the GUI thread."""
+
+        if token != self._proxy_token or self._image is None:
+            return
         self._processed = channels
-        self._notes = info if isinstance(info, dict) else {"notes": [] if info is None else [str(info)]}
+        self._notes = info
         self._result_mode = None
-        if isinstance(self._notes, dict) and self._notes.get("color_mode"):
-            self._result_mode = str(self._notes.get("color_mode")).lower()
-        self._processed_names = self._result_names(self._image, channels, self._notes)
+        if isinstance(info, dict) and info.get("color_mode"):
+            self._result_mode = str(info.get("color_mode")).lower()
+        self._processed_names = self._result_names(self._image, channels, info)
         self._ensure_view_items(self._processed_names)
         self._update_ink()
         self._update_convert_note()
@@ -2359,9 +2520,15 @@ class MainWindow(QMainWindow):
             self.ink_hint.setStyleSheet("color: #f08c8c;")
             return
         try:
-            cmyk = np.ascontiguousarray(image[:, :, :4])
-            limit = float((self._params or {}).get("tac_limit", 3.2))
-            stats = coverage_stats(cmyk, tac_limit=limit)
+            # The pipeline already computed coverage with the current TAC
+            # limit; recomputing here walks the whole image a second time.
+            stats = None
+            if isinstance(self._notes, dict) and isinstance(self._notes.get("stats"), dict):
+                stats = self._notes["stats"]
+            if stats is None:
+                cmyk = np.ascontiguousarray(image[:, :, :4])
+                limit = float((self._params or {}).get("tac_limit", 3.2))
+                stats = coverage_stats(cmyk, tac_limit=limit)
         except Exception as exc:
             traceback.print_exc()
             self.ink_numbers.setVisible(False)
@@ -2490,6 +2657,13 @@ class MainWindow(QMainWindow):
         self.source_profile_label.setToolTip(self.source_profile_path or "")
         self.dest_profile_label.setText(self._profile_caption(self.dest_profile_path))
         self.dest_profile_label.setToolTip(self.dest_profile_path or "")
+        # Persistent ICC warning in the toolbar (F4).
+        has_dest = bool(self.dest_profile_path)
+        self.icc_status.setText("✓ 印刷 ICC 已就绪" if has_dest else "⚠ 未导入印刷 ICC")
+        self.icc_status.setObjectName("iccOk" if has_dest else "iccWarn")
+        self.icc_status.setStyleSheet(
+            "color: #8fd0a8;" if has_dest else "color: #f08c8c; font-weight: 600;"
+        )
 
     def _profile_caption(self, path: str | None) -> str:
         if not path:
@@ -2508,10 +2682,15 @@ class MainWindow(QMainWindow):
         self.mode_label.setText(f"色彩 {self._status_mode()}")
         stats = self._last_stats or {}
         max_tac = _stat(stats, "max_tac", "tac_max") if stats else None
+        over = _stat(stats, "area_over_limit") or 0.0
         if max_tac is None:
             self.tac_label.setText("最大总墨量 —")
+            self.tac_label.setStyleSheet("")
         else:
-            self.tac_label.setText(f"最大总墨量 {max_tac * 100:.0f}%")
+            limit = float((self._params or {}).get("tac_limit", 3.2))
+            flag = " ⚠超限" if over > 0 else ""
+            self.tac_label.setText(f"最大总墨量 {max_tac * 100:.0f}% / 上限 {limit * 100:.0f}%{flag}")
+            self.tac_label.setStyleSheet("color: #f08c8c;" if over > 0 else "")
 
     def _status_mode(self) -> str:
         mode = self._result_mode
