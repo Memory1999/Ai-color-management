@@ -43,6 +43,7 @@ class CurveEditor(QWidget):
         self._selected: int | None = None
         self._grabbed = False
         self._last_delete = 0.0
+        self._hover: QPointF | None = None  # PS-style hover readout
 
     def sizeHint(self) -> QSize:
         return QSize(280, 280)
@@ -128,6 +129,47 @@ class CurveEditor(QWidget):
                 painter.setPen(QPen(QColor("#ffffff"), 1.2))
                 painter.drawEllipse(center, 5.0, 5.0)
 
+        # Photoshop-style hover: crosshair at the cursor and a marker on the
+        # curve at the same input, with the input/output percentages.
+        if self._hover is not None and rect.contains(self._hover):
+            hx, _hy = self._from_px(self._hover)
+            out = self._value_at(hx)
+            on_curve = self._to_px(hx, out)
+            top = self._to_px(hx, 1.0)
+            bottom = self._to_px(hx, 0.0)
+            left = self._to_px(0.0, out)
+            right = self._to_px(1.0, out)
+            painter.setPen(QPen(QColor(143, 208, 168, 150), 1, Qt.PenStyle.DashLine))
+            painter.drawLine(top, bottom)
+            painter.drawLine(left, right)
+            painter.setBrush(QColor("#f0c674"))
+            painter.setPen(QPen(QColor("#ffffff"), 1.2))
+            painter.drawEllipse(on_curve, 5.0, 5.0)
+            label = f"入 {hx * 100.0:.0f}%  出 {out * 100.0:.0f}%"
+            painter.setPen(QColor("#3f6212"))
+            painter.drawText(
+                QRectF(rect.left() + 6, rect.top() + 6, rect.width() - 12, 18),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                label,
+            )
+
+    def _value_at(self, x: float) -> float:
+        """Curve output at input ``x`` by linear interpolation."""
+
+        if x <= self._points[0][0]:
+            return self._points[0][1]
+        if x >= self._points[-1][0]:
+            return self._points[-1][1]
+        for index in range(len(self._points) - 1):
+            x0, y0 = self._points[index]
+            x1, y1 = self._points[index + 1]
+            if x0 <= x <= x1:
+                if x1 - x0 <= 1e-9:
+                    return y1
+                t = (x - x0) / (x1 - x0)
+                return y0 + (y1 - y0) * t
+        return x
+
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             index = self._hit(event.position())
@@ -147,6 +189,7 @@ class CurveEditor(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
+        self._hover = QPointF(event.position())
         if self._drag is not None:
             self._move_drag(event.position())
             event.accept()
@@ -154,6 +197,7 @@ class CurveEditor(QWidget):
         index = self._hit(event.position())
         movable = index is not None and 0 < index < len(self._points) - 1
         self.setCursor(Qt.CursorShape.SizeAllCursor if movable else Qt.CursorShape.ArrowCursor)
+        self.update()
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
@@ -180,6 +224,8 @@ class CurveEditor(QWidget):
         event.accept()
 
     def leaveEvent(self, event) -> None:
+        self._hover = None
+        self.update()
         if self._drag is None:
             self.setCursor(Qt.CursorShape.ArrowCursor)
         super().leaveEvent(event)

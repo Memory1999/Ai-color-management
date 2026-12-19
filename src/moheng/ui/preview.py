@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGraphicsLineItem,
     QGraphicsPixmapItem,
+    QGraphicsRectItem,
     QGraphicsScene,
     QGraphicsTextItem,
     QGraphicsView,
@@ -82,35 +83,6 @@ class _Loupe(QFrame):
         self.hide()
 
 
-class _Magnifier(QFrame):
-    """Acrobat-style local magnifier: a crop of the current view, enlarged.
-
-    Unlike the dot loupe this shows the actual on-screen pixels around the
-    cursor, so it works in every view mode (composite, separation, TAC).
-    """
-
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
-        self.setObjectName("magnifier")
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.setStyleSheet(
-            "QFrame#magnifier { background: #1b1b1e; border: 2px solid #5b9bd5; "
-            "border-radius: 4px; }"
-            "QLabel { color: #f4f2ed; background: transparent; }"
-        )
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 4, 6, 6)
-        layout.setSpacing(4)
-        self.caption = QLabel("放大镜 4×")
-        self.caption.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        self.image = QLabel()
-        self.image.setFixedSize(220, 220)
-        self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.caption)
-        layout.addWidget(self.image)
-        self.hide()
-
-
 class PreviewView(QGraphicsView):
     """Wheel zooms around the cursor. Drag pans. zoom_changed reports the scale."""
 
@@ -161,9 +133,11 @@ class PreviewView(QGraphicsView):
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
         self._loupe = _Loupe(self.viewport())
-        self._magnifier = _Magnifier(self.viewport())
-        self._magnifier_enabled = False
-        self._magnifier_factor = 4.0
+        # Zoom-to-region: drag a rectangle, release, and the view fits that
+        # rectangle. This is the Acrobat-style magnifier the user asked for.
+        self._zoom_select_enabled = False
+        self._zoom_select_start: QPointF | None = None
+        self._zoom_select_rect: QGraphicsRectItem | None = None
         # Ruler: press to set the first point, drag to the second, release to
         # keep the reading. mm_per_px is set from the page size by the window.
         self._measure_mode = False
@@ -306,53 +280,52 @@ class PreviewView(QGraphicsView):
         self._overlay.setTransform(QTransform.fromScale(sx, sy))
         self._overlay.setVisible(True)
 
-    def set_magnifier_enabled(self, enabled: bool) -> None:
-        self._magnifier_enabled = bool(enabled)
-        if not self._magnifier_enabled:
-            self._magnifier.hide()
+    def set_zoom_select_enabled(self, enabled: bool) -> None:
+        """Turn the drag-to-zoom rectangle on/off."""
 
-    def set_magnifier_factor(self, factor: float) -> None:
-        try:
-            value = float(factor)
-            if 2.0 <= value <= 8.0:
-                self._magnifier_factor = value
-                self._magnifier.caption.setText(f"放大镜 {value:.0f}×")
-        except (TypeError, ValueError):
-            pass
+        self._zoom_select_enabled = bool(enabled)
+        self.setDragMode(
+            QGraphicsView.DragMode.NoDrag if self._zoom_select_enabled else QGraphicsView.DragMode.ScrollHandDrag
+        )
+        if not self._zoom_select_enabled:
+            self._clear_zoom_select()
 
-    def show_magnifier(self, viewport_x: float, viewport_y: float) -> None:
-        """Enlarge the pixels around the cursor from the current viewport."""
+    def _clear_zoom_select(self) -> None:
+        if self._zoom_select_rect is not None:
+            self.scene().removeItem(self._zoom_select_rect)
+            self._zoom_select_rect = None
+        self._zoom_select_start = None
 
-        if not self._magnifier_enabled or not self._pix.isVisible():
-            self._magnifier.hide()
+    def _draw_zoom_select(self, end: QPointF) -> None:
+        if self._zoom_select_start is None:
             return
-        try:
-            shot = self.viewport().grab().toImage()
-            if shot.isNull():
-                return
-            side = int(round(220 / self._magnifier_factor))
-            side = max(16, min(side, shot.width(), shot.height()))
-            cx = int(viewport_x)
-            cy = int(viewport_y)
-            x0 = min(max(0, cx - side // 2), max(0, shot.width() - side))
-            y0 = min(max(0, cy - side // 2), max(0, shot.height() - side))
-            crop = shot.copy(x0, y0, side, side)
-            enlarged = crop.scaled(
-                220,
-                220,
-                Qt.AspectRatioMode.IgnoreAspectRatio,
-                Qt.TransformationMode.FastTransformation,
+        rect = QRectF(self._zoom_select_start, end).normalized()
+        if self._zoom_select_rect is None:
+            self._zoom_select_rect = self.scene().addRect(
+                rect,
+                QPen(QColor("#5b9bd5"), 1.5, Qt.PenStyle.DashLine),
+                QColor(91, 155, 213, 55),
             )
-            self._magnifier.image.setPixmap(QPixmap.fromImage(enlarged))
-            self._magnifier.adjustSize()
-            self._place_widget(self._magnifier, viewport_x, viewport_y)
-            self._magnifier.show()
-            self._magnifier.raise_()
-        except Exception:
-            self._magnifier.hide()
+            self._zoom_select_rect.setZValue(20)
+        else:
+            self._zoom_select_rect.setRect(rect)
 
-    def hide_magnifier(self) -> None:
-        self._magnifier.hide()
+    def _finish_zoom_select(self, end: QPointF) -> None:
+        if self._zoom_select_start is None:
+            return
+        rect = QRectF(self._zoom_select_start, end).normalized()
+        self._clear_zoom_select()
+        if rect.width() < 8 or rect.height() < 8:
+            return  # a click, not a drag
+        image_rect = self._pix.sceneBoundingRect()
+        rect = rect.intersected(image_rect)
+        if rect.isEmpty():
+            return
+        self.fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
+        self._zoom = self.transform().m11() or self._zoom
+        self._refresh_transformation()
+        self.zoom_changed.emit(self._zoom)
+        self._emit_view_changed()
 
     def show_loupe(self, rgb, text: str, viewport_x: float, viewport_y: float) -> None:
         image = ndarray_to_qimage(rgb)
@@ -417,6 +390,11 @@ class PreviewView(QGraphicsView):
         event.accept()
 
     def mousePressEvent(self, event) -> None:
+        if self._zoom_select_enabled and event.button() == Qt.MouseButton.LeftButton:
+            self._zoom_select_start = self.mapToScene(event.position().toPoint())
+            self._draw_zoom_select(self._zoom_select_start)
+            event.accept()
+            return
         if self._measure_mode and event.button() == Qt.MouseButton.LeftButton:
             self._measure_start = self.mapToScene(event.position().toPoint())
             self._update_measurement(self._measure_start)
@@ -435,6 +413,10 @@ class PreviewView(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
+        if self._zoom_select_enabled and self._zoom_select_start is not None:
+            self._draw_zoom_select(self.mapToScene(event.position().toPoint()))
+            event.accept()
+            return
         if self._measure_mode and self._measure_start is not None:
             self._update_measurement(self.mapToScene(event.position().toPoint()))
             event.accept()
@@ -442,6 +424,11 @@ class PreviewView(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
+        if self._zoom_select_enabled and event.button() == Qt.MouseButton.LeftButton:
+            if self._zoom_select_start is not None:
+                self._finish_zoom_select(self.mapToScene(event.position().toPoint()))
+            event.accept()
+            return
         if self._measure_mode and event.button() == Qt.MouseButton.LeftButton:
             if self._measure_start is not None:
                 self._update_measurement(self.mapToScene(event.position().toPoint()))
@@ -475,11 +462,8 @@ class PreviewView(QGraphicsView):
             point = pos.toPoint()
             scene = self.mapToScene(point)
             self.pointer_moved.emit(float(scene.x()), float(scene.y()), float(point.x()), float(point.y()))
-            if self._magnifier_enabled:
-                self.show_magnifier(float(point.x()), float(point.y()))
         elif etype == QEvent.Type.Leave:
             self.pointer_left.emit()
-            self.hide_magnifier()
         return super().viewportEvent(event)
 
     def _fit_if_possible(self) -> None:

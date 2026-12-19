@@ -618,9 +618,9 @@ def test_magnifier_toggle_and_loupe_switch():
     assert w.magnifier_button.isChecked() is False
     assert w.loupe_button.isChecked() is True
     w.magnifier_button.setChecked(True)
-    assert w.preview._magnifier_enabled is True
+    assert w.preview._zoom_select_enabled is True
     w.magnifier_button.setChecked(False)
-    assert w.preview._magnifier_enabled is False and w.preview._magnifier.isHidden()
+    assert w.preview._zoom_select_enabled is False
     # Turning the loupe off must stop it from reappearing on pointer moves.
     w.loupe_button.setChecked(False)
     w._on_pointer(10, 10, 50, 50)
@@ -643,3 +643,47 @@ def test_first_run_dialog_has_room_for_wrapped_labels():
         QDialog.exec = original
     assert captured and captured[0][0] >= 520 and captured[0][1] >= 400
     w.close()
+
+
+def test_multi_sample_panel_records_points():
+    from PySide6.QtWidgets import QApplication
+    from moheng.ui.sample_panel import SamplePanel
+
+    app = QApplication.instance() or QApplication([])
+    panel = SamplePanel()
+    panel.add_sample(10, 20, ["C 50%", "M 20%", "TAC 80%"], "TAC 80%")
+    panel.add_sample(30, 40, ["C 10%", "K 90%"], "TAC 100%")
+    assert panel.count() == 2
+    assert "10,20" in panel.table.item(0, 0).text()
+    panel.clear()
+    assert panel.count() == 0 and panel.table.rowCount() == 0
+
+
+def test_spot_color_override_takes_precedence():
+    from PySide6.QtWidgets import QApplication
+    from moheng.ui.main_window import MainWindow
+    from moheng.model import WorkingImage
+
+    app = QApplication.instance() or QApplication([])
+    w = MainWindow()
+    img = WorkingImage(channels=np.zeros((4, 4, 5), np.uint8),
+        channel_names=["C", "M", "Y", "K", "Gold"], color_mode="cmyk",
+        dpi=(300., 300.), icc_profile=None, source_path="/tmp/x.tif",
+        page_index=0, page_count=1, info={"spot_colors": {"Gold": [10, 20, 30]}})
+    w._image = img
+    assert w._spot_colors()["Gold"] == [10, 20, 30]
+    w._spot_color_overrides["Gold"] = [200, 100, 50]
+    assert w._spot_colors()["Gold"] == [200, 100, 50]
+    w._reset_spot_colors()
+    assert w._spot_colors()["Gold"] == [10, 20, 30]
+    w.close()
+
+
+def test_curve_hover_value_interpolation():
+    from moheng.ui.curve_editor import CurveEditor
+
+    editor = CurveEditor()
+    editor.set_points([(0, 0), (0.5, 0.8), (1, 1)])
+    assert abs(editor._value_at(0.25) - 0.4) < 1e-6
+    assert abs(editor._value_at(0.75) - 0.9) < 1e-6
+    assert editor._value_at(0.0) == 0.0 and editor._value_at(1.0) == 1.0

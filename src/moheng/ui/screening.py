@@ -26,15 +26,15 @@ _ROW_LABELS = {
     "Y": "用于黄色的系统角度",
     "K": "用于黑色的系统角度",
 }
-_INKS = (("Cyan", "C"), ("Magenta", "M"), ("Yellow", "Y"), ("Black", "K"))
+_INKS = (("青 C", "C"), ("品红 M", "M"), ("黄 Y", "Y"), ("黑 K", "K"))
 _CLASSIC = (165.0, 45.0, 0.0, 105.0)
 _FOUNDER = (15.0, 75.0, 0.0, 45.0)
 _DOTS = (
-    ("Round", "round"),
-    ("Round-Square", "round-square"),
-    ("Elliptical", "ellipse"),
-    ("Square", "square"),
-    ("Line", "line"),
+    ("圆形点", "round"),
+    ("方圆点（中间方、两端圆）", "round-square"),
+    ("椭圆形点", "ellipse"),
+    ("方形点", "square"),
+    ("线形网", "line"),
 )
 _PLATES = (1270, 2400, 2540, 4000)
 _LPI_PRESETS = (133, 150, 175, 200)
@@ -173,7 +173,7 @@ class ScreeningPanel(QWidget):
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.system_combo = QComboBox()
-        self.system_combo.addItem("IS Classic", "classic")
+        self.system_combo.addItem("IS 经典（165/45/0/105）", "classic")
         self.system_combo.addItem("IS 方正", "founder")
         self.system_combo.addItem("自定义", "custom")
         form.addRow("加网系统", self.system_combo)

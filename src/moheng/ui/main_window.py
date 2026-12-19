@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QColorDialog,
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
@@ -66,6 +67,7 @@ from moheng.model import DocumentInfo, WorkingImage, default_job_params
 from moheng.ui.curve_editor import CurveEditor
 from moheng.ui.help_content import guide_as_html
 from moheng.ui.preview import PreviewView
+from moheng.ui.sample_panel import SamplePanel
 from moheng.ui.renderer import (
     CropSpec,
     RenderManager,
@@ -76,8 +78,8 @@ from moheng.ui.renderer import (
 )
 from moheng.ui.screening import ScreeningPanel
 
-def pixel_readout(channels, row: int, col: int, names) -> str:
-    """Format the ink values at one processed pixel as percentages plus TAC."""
+def pixel_sample(channels, row: int, col: int, names) -> tuple[list[str], str]:
+    """Return (ink value strings, TAC string) at one processed pixel."""
 
     arr = np.asarray(channels)
     sample = arr[max(0, int(row)), max(0, int(col))]
@@ -86,9 +88,18 @@ def pixel_readout(channels, row: int, col: int, names) -> str:
         if index >= int(sample.shape[0]):
             break
         parts.append(f"{name} {int(sample[index]) / 255.0 * 100.0:.0f}%")
+    tac_text = "—"
     if sample.shape[0] >= 4:
         tac = float(np.sum(sample[:4], dtype=np.float64)) / 255.0 * 100.0
-        parts.append(f"TAC {tac:.0f}%")
+        tac_text = f"TAC {tac:.0f}%"
+        parts.append(tac_text)
+    return parts, tac_text
+
+
+def pixel_readout(channels, row: int, col: int, names) -> str:
+    """Format the ink values at one processed pixel as percentages plus TAC."""
+
+    parts, _tac = pixel_sample(channels, row, col, names)
     return "  ".join(parts)
 
 
@@ -450,6 +461,8 @@ class MainWindow(QMainWindow):
         self._slider_held = False
         # Pixel probe: (scene_x, scene_y) locked by Ctrl+click, else follows pointer.
         self._probe_lock: tuple[float, float] | None = None
+        self._sample_panel: SamplePanel | None = None
+        self._spot_color_overrides: dict[str, list[int]] = {}
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(150)
@@ -569,9 +582,13 @@ class MainWindow(QMainWindow):
         view_row.addWidget(self.magnifier_button)
         view_row.addWidget(self.loupe_button)
         tools.addLayout(view_row)
+        self.sample_button = QPushButton("取样点窗口")
+        self.sample_button.setCheckable(True)
+        self.sample_button.setToolTip("打开悬浮取样窗；Command+左键在图上取样，可记录多个点。")
+        tools.addWidget(self.sample_button)
         probe_hint = _hint(
-            "取样：Ctrl+点击锁定读数。测量：按住拖动读距离与角度。"
-            "放大镜：跟随光标放大。网点窗口：实时看该处网点。"
+            "取样：Command+点击记录到取样窗。测量：按住拖动读距离与角度。"
+            "框选放大：拖框后放大该区域。网点窗口：实时看该处网点。"
         )
         probe_hint.setMinimumHeight(80)  # wrapped text needs room or it clips
         tools.addWidget(probe_hint)
@@ -838,9 +855,9 @@ class MainWindow(QMainWindow):
         self.measure_button = QPushButton("测量")
         self.measure_button.setCheckable(True)
         self.measure_button.setToolTip("标尺：在图上按住拖动测量距离与角度（毫米）。再点一次退出。")
-        self.magnifier_button = QPushButton("放大镜")
+        self.magnifier_button = QPushButton("框选放大")
         self.magnifier_button.setCheckable(True)
-        self.magnifier_button.setToolTip("像 Acrobat 一样跟随光标局部放大当前画面。再点一次关闭。")
+        self.magnifier_button.setToolTip("框选放大：按住拖出一个框，松开后主画面放大到该区域。再点一次退出。")
         self.loupe_button = QPushButton("网点窗口")
         self.loupe_button.setCheckable(True)
         self.loupe_button.setChecked(True)
@@ -877,7 +894,8 @@ class MainWindow(QMainWindow):
 
     def _build_info_page(self) -> None:
         layout = self._add_page("① 文件信息")
-        form = _form()
+        # Each value gets the full panel width: long paths and spot lists were
+        # elided when squeezed into a two-column QFormLayout.
         for key, title in (
             ("path", "路径"),
             ("kind", "类型"),
@@ -891,10 +909,12 @@ class MainWindow(QMainWindow):
             ("spots", "专色"),
             ("warnings", "警告"),
         ):
+            caption = QLabel(title)
+            caption.setObjectName("hint")
+            layout.addWidget(caption)
             value = _value_label()
-            form.addRow(title, value)
+            layout.addWidget(value)
             self._info_values[key] = value
-        layout.addLayout(form)
         layout.addStretch(1)
 
     def _build_ink_page(self) -> None:
@@ -1057,6 +1077,20 @@ class MainWindow(QMainWindow):
         self.convert_note.setObjectName("hint")
         self.convert_note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.convert_note)
+        # Spot colour overrides: edit the display colour of each spot ink.
+        self.spot_group = QGroupBox("专色显示色（可改）")
+        self.spot_group.setToolTip("改专色的屏幕模拟色，仅影响预览，不改分色数据。")
+        self.spot_layout = QVBoxLayout(self.spot_group)
+        self.spot_layout.setContentsMargins(8, 8, 8, 8)
+        self.spot_layout.setSpacing(6)
+        self.spot_layout.addWidget(
+            _hint("点色块改颜色；「恢复」回到 PDF 里的替代色。修改只影响预览。")
+        )
+        self.spot_buttons: dict[str, QPushButton] = {}
+        self.spot_reset_button = QPushButton("全部恢复默认")
+        self.spot_reset_button.clicked.connect(self._reset_spot_colors)
+        self.spot_layout.addWidget(self.spot_reset_button)
+        layout.addWidget(self.spot_group)
         layout.addStretch(1)
         self.source_button.clicked.connect(lambda: self._import_profile("source"))
         self.dest_button.clicked.connect(lambda: self._import_profile("dest"))
@@ -1138,6 +1172,7 @@ class MainWindow(QMainWindow):
         self.measure_button.toggled.connect(self._on_measure)
         self.magnifier_button.toggled.connect(self._on_magnifier)
         self.loupe_button.toggled.connect(self._on_loupe_toggle)
+        self.sample_button.toggled.connect(self._on_sample_toggle)
         self.preview.measured.connect(self._on_measured)
         self.guide_button.clicked.connect(self._show_guide)
         self.preview.zoom_changed.connect(self._on_zoom)
@@ -1297,6 +1332,7 @@ class MainWindow(QMainWindow):
         self._image = None
         self._native = None
         self._probe_lock = None
+        self._spot_color_overrides.clear()
         self._renderer.invalidate()
         self._renderer.clear_cache()
         self._page_points = None
@@ -2032,6 +2068,7 @@ class MainWindow(QMainWindow):
             self._result_mode = str(info.get("color_mode")).lower()
         self._processed_names = self._result_names(self._image, channels, info)
         self._ensure_view_items(self._processed_names)
+        self._refresh_spot_buttons()
         self._update_ink()
         self._update_convert_note()
         self._update_moire()
@@ -2074,7 +2111,57 @@ class MainWindow(QMainWindow):
             return {}
         info = image.info or {}
         colors = info.get("spot_colors")
-        return dict(colors) if isinstance(colors, dict) else {}
+        result = dict(colors) if isinstance(colors, dict) else {}
+        # Operator overrides take precedence over PDF alternate colours.
+        result.update(self._spot_color_overrides)
+        return result
+
+    def _refresh_spot_buttons(self) -> None:
+        """Build one colour swatch per spot ink in the current document."""
+
+        names = [
+            str(name)
+            for name in (self._processed_names or self._control_names or [])
+            if str(name).upper() not in {"C", "M", "Y", "K", "R", "G", "B", "GRAY", "GREY"}
+        ]
+        colors = self._spot_colors()
+        for name, button in list(self.spot_buttons.items()):
+            if name not in names:
+                self.spot_layout.removeWidget(button)
+                button.deleteLater()
+                self.spot_buttons.pop(name, None)
+        for name in names:
+            rgb = colors.get(name) or colors.get(name.upper()) or [200, 200, 200]
+            button = self.spot_buttons.get(name)
+            if button is None:
+                button = QPushButton(name)
+                button.clicked.connect(lambda _checked=False, n=name: self._edit_spot_color(n))
+                self.spot_layout.insertWidget(self.spot_layout.count() - 1, button)
+                self.spot_buttons[name] = button
+            r, g, b = (int(rgb[0]), int(rgb[1]), int(rgb[2])) if len(rgb) >= 3 else (200, 200, 200)
+            button.setText(f"{name}  ■ rgb({r},{g},{b})")
+            button.setStyleSheet(
+                f"background: rgb({r},{g},{b}); color: {'#ffffff' if r + g + b < 380 else '#1f1d1a'};"
+            )
+        self.spot_group.setVisible(bool(names))
+
+    def _edit_spot_color(self, name: str) -> None:
+        colors = self._spot_colors()
+        current = colors.get(name) or colors.get(name.upper()) or [200, 200, 200]
+        initial = QColor(int(current[0]), int(current[1]), int(current[2]))
+        chosen = QColorDialog.getColor(initial, self, f"设置专色 {name} 的显示色")
+        if not chosen.isValid():
+            return
+        self._spot_color_overrides[name] = [chosen.red(), chosen.green(), chosen.blue()]
+        self._refresh_spot_buttons()
+        self._schedule()
+        self._schedule_sharp()
+
+    def _reset_spot_colors(self) -> None:
+        self._spot_color_overrides.clear()
+        self._refresh_spot_buttons()
+        self._schedule()
+        self._schedule_sharp()
 
     def _proof_kwargs(self) -> dict:
         """Soft-proof arguments for ``composite_rgb`` plus spot display colours."""
@@ -2271,12 +2358,10 @@ class MainWindow(QMainWindow):
             self.measure_label.setText("测量 —")
 
     def _on_magnifier(self, checked: bool) -> None:
-        self.preview.set_magnifier_enabled(bool(checked))
+        # The button now means drag-to-zoom a region (Acrobat style).
+        self.preview.set_zoom_select_enabled(bool(checked))
         if checked:
-            self.statusBar().showMessage("放大镜：跟随光标局部放大当前画面", 4000)
-        elif self._loupe_at is not None:
-            # magnifier and loupe can both be on; hiding one does not affect the other
-            pass
+            self.statusBar().showMessage("框选放大：在画面上按住拖出一个框，松开后放大该区域", 5000)
 
     def _on_loupe_toggle(self, checked: bool) -> None:
         if not checked:
@@ -2313,15 +2398,40 @@ class MainWindow(QMainWindow):
         if self._probe_lock is None:
             self.pixel_label.setText("取样：Ctrl+点击锁定")
 
-    def _on_probe_click(self, scene_x: float, scene_y: float) -> None:
-        """Ctrl+click toggles a locked readout so the value can be copied."""
+    def _on_sample_toggle(self, checked: bool) -> None:
+        """Show/hide the floating multi-point sample window."""
 
+        if checked:
+            if self._sample_panel is None:
+                self._sample_panel = SamplePanel(self)
+            self._sample_panel.show()
+            self._sample_panel.raise_()
+            self.statusBar().showMessage("取样窗已打开：Command+左键在图上逐个取样", 5000)
+        elif self._sample_panel is not None:
+            self._sample_panel.hide()
+
+    def _on_probe_click(self, scene_x: float, scene_y: float) -> None:
+        """Command+click records a sample in the floating panel, or locks readout."""
+
+        if self._sample_panel is not None and self._sample_panel.isVisible():
+            processed = self._processed
+            size = self.preview.image_pixel_size()
+            if processed is not None and getattr(processed, "ndim", 0) == 3 and size is not None:
+                w = min(size[0] - 1, max(0, int(scene_x)))
+                h = min(size[1] - 1, max(0, int(scene_y)))
+                h = min(h, int(processed.shape[0]) - 1)
+                w = min(w, int(processed.shape[1]) - 1)
+                parts, tac = pixel_sample(processed, h, w, self._processed_names)
+                self._sample_panel.add_sample(w, h, parts, tac)
+                self.statusBar().showMessage(f"已记录取样点 {self._sample_panel.count()}", 2000)
+            return
+        # No panel: keep the original single-point lock behaviour.
         if self._probe_lock is not None:
             self._probe_lock = None
             self.statusBar().showMessage("取样已解锁", 2000)
         else:
             self._probe_lock = (float(scene_x), float(scene_y))
-            self.statusBar().showMessage("取样已锁定；再按 Ctrl+点击解锁", 3000)
+            self.statusBar().showMessage("取样已锁定；再按 Command+点击解锁", 3000)
         self._update_pixel_readout(scene_x, scene_y)
 
     def _update_pixel_readout(self, scene_x: float, scene_y: float) -> None:
