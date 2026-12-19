@@ -57,6 +57,7 @@ from moheng.engine.convert import inspect_icc
 from moheng.engine.curves import preset_highlight, preset_linear, preset_midtone, preset_shadow
 from moheng.engine.ink import coverage_stats
 from moheng.engine.pipeline import apply_pipeline
+from moheng.engine.preflight import Finding, run_preflight
 from moheng.engine.preview import composite_rgb, separation_view, tac_heatmap_rgb
 from moheng.engine.screen import moire_warnings, simulate_halftone
 from moheng.io.export import export_cmyk_tiff
@@ -67,6 +68,7 @@ from moheng.model import DocumentInfo, WorkingImage, default_job_params
 from moheng.ui.curve_editor import CurveEditor
 from moheng.ui.help_content import guide_as_html
 from moheng.ui.preview import PreviewView
+from moheng.ui.preflight_panel import PreflightPanel
 from moheng.ui.sample_panel import SamplePanel
 from moheng.ui.renderer import (
     CropSpec,
@@ -458,12 +460,15 @@ class MainWindow(QMainWindow):
         self._renderer.done.connect(self._on_render_done)
         self._renderer.failed.connect(self._on_render_failed)
         self._renderer.job_done.connect(self._on_pipeline_done)
+        self._renderer.result.connect(self._on_preflight_done)
         self._proxy_token = 0
         self._slider_held = False
         # Pixel probe: (scene_x, scene_y) locked by Ctrl+click, else follows pointer.
         self._probe_lock: tuple[float, float] | None = None
         self._sample_panel: SamplePanel | None = None
         self._spot_color_overrides: dict[str, list[int]] = {}
+        self._findings: list[Finding] = []
+        self._preflight_token = 0
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(150)
@@ -546,6 +551,7 @@ class MainWindow(QMainWindow):
         self.toolbox.setMinimumWidth(300)
         # Pages follow the prepress workflow: source → separation → plates →
         # proof → output. See the 使用说明 dialog for the intended order.
+        self._build_preflight_page()
         self._build_info_page()
         self._build_color_page()
         self._build_gcr_page()
@@ -638,7 +644,9 @@ class MainWindow(QMainWindow):
         self.pixel_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.measure_label = QLabel("测量 —")
         self.measure_label.setToolTip("用工具栏「测量」拖出标尺后，这里显示距离与角度。")
-        for label in (self.zoom_label, self.mode_label, self.tac_label, self.measure_label, self.pixel_label):
+        self.preflight_label = QLabel("预检 —")
+        self.preflight_label.setToolTip("预检发现的错误/警告数。点击右侧「⓪ 预检」查看明细。")
+        for label in (self.preflight_label, self.zoom_label, self.mode_label, self.tac_label, self.measure_label, self.pixel_label):
             self.statusBar().addPermanentWidget(label)
 
     def _build_menu(self) -> None:
@@ -652,6 +660,10 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         self.act_quit = menu.addAction("退出")
         self.act_quit.setShortcut(QKeySequence.StandardKey.Quit)
+
+        tools_menu = self.menuBar().addMenu("工具")
+        self.act_preflight = tools_menu.addAction("运行预检…")
+        self.act_preflight.setShortcut(QKeySequence("F9"))
 
         help_menu = self.menuBar().addMenu("帮助")
         self.act_guide = help_menu.addAction("使用说明…")
@@ -675,6 +687,15 @@ class MainWindow(QMainWindow):
         close.clicked.connect(dialog.accept)
         layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
         dialog.exec()
+
+    def _show_preflight(self, _checked: bool = False) -> None:
+        """Jump to the preflight page and refresh its findings."""
+
+        for index in range(self.toolbox.count()):
+            if "预检" in self.toolbox.itemText(index):
+                self.toolbox.setCurrentIndex(index)
+                break
+        self._run_preflight()
 
     def _show_troubleshoot(self, _checked: bool = False) -> None:
         """Show only the troubleshooting section of the guide."""
@@ -906,6 +927,64 @@ class MainWindow(QMainWindow):
         layout.setSpacing(8)
         self.toolbox.addItem(_PanelScroll(inner), title)
         return layout
+
+    def _build_preflight_page(self) -> None:
+        layout = self._add_page("⓪ 预检")
+        self.preflight_panel = PreflightPanel()
+        self.preflight_panel.rerun.clicked.connect(self._run_preflight)
+        self.preflight_panel.summary_changed.connect(self._on_preflight_summary)
+        layout.addWidget(self.preflight_panel)
+
+    def _run_preflight(self, _checked: bool = False) -> None:
+        """Run preflight off the GUI thread using the current processed page."""
+
+        if self._image is None:
+            self.preflight_panel.set_findings([])
+            return
+        doc_path = self._doc.path if self._doc else ""
+        image = self._image
+        channels = self._processed
+        names = list(self._processed_names or [])
+        params = dict(self._params or {})
+        limit = float(params.get("tac_limit", 3.2))
+
+        def job():
+            return run_preflight(
+                doc_path=doc_path,
+                image=image,
+                channels=channels,
+                channel_names=names,
+                tac_limit=limit,
+                min_dpi=300.0,
+            )
+
+        self._preflight_token = self._renderer.submit_callable(job)
+
+    def _on_preflight_done(self, token: int, findings) -> None:
+        if token != self._preflight_token:
+            return
+        self._findings = list(findings or [])
+        self.preflight_panel.set_findings(self._findings)
+
+    def _on_preflight_summary(self, text: str) -> None:
+        self.statusBar().showMessage(f"预检：{text}", 4000)
+        self._update_preflight_status()
+
+    def _update_preflight_status(self) -> None:
+        label = getattr(self, "preflight_label", None)
+        if label is None:
+            return
+        errors = sum(1 for f in self._findings if f.severity == "error")
+        warns = sum(1 for f in self._findings if f.severity == "warn")
+        if not self._findings:
+            label.setText("预检 —")
+            label.setStyleSheet("")
+        elif errors:
+            label.setText(f"预检 {errors} 错误")
+            label.setStyleSheet("color: #f08c8c; font-weight: 600;")
+        else:
+            label.setText(f"预检 {warns} 警告")
+            label.setStyleSheet("color: #f0c674;")
 
     def _build_info_page(self) -> None:
         layout = self._add_page("① 文件信息")
@@ -1192,6 +1271,7 @@ class MainWindow(QMainWindow):
         self.act_export_tiff.triggered.connect(self._export_tiff)
         self.act_export_params.triggered.connect(self._export_params)
         self.act_quit.triggered.connect(self.close)
+        self.act_preflight.triggered.connect(self._show_preflight)
         self.act_guide.triggered.connect(self._show_guide)
         self.act_first_run.triggered.connect(self._show_first_run)
         self.act_intro.triggered.connect(self._show_troubleshoot)
@@ -2103,6 +2183,7 @@ class MainWindow(QMainWindow):
         self._render_view()
         self._update_status_mode()
         self._schedule_sharp()
+        self._run_preflight()
 
     def _params_for_engine(self, dpi: float | None = None) -> dict:
         try:
@@ -3003,14 +3084,15 @@ class MainWindow(QMainWindow):
         """
 
         issues: list[str] = []
+        # Include preflight findings that would produce a bad plate.
+        for finding in self._findings:
+            if finding.severity in {"error", "warn"}:
+                issues.append(f"[{finding.title}] {finding.detail} — {finding.suggestion}")
         params = self._params or {}
         dest = params.get("dest_profile")
         if not (isinstance(dest, (bytes, bytearray)) and dest):
             issues.append("未导入印刷 ICC：导出的 CMYK 数值不代表目标印刷条件（导出时会再次确认）")
-        stats = self._last_stats or {}
-        over = _stat(stats, "area_over_limit")
-        if over is not None and float(over) > 0:
-            issues.append(f"总墨量超限面积 {float(over) * 100:.2f}%：建议回到「③ 分色 · GCR/TAC」调整")
+        # TAC overflow is already reported by the preflight findings above.
         names = list(self._processed_names or [])
         if len(names) > 4:
             issues.append(f"含 {len(names) - 4} 个专色：确认导出为多通道 TIFF，并让印厂按 InkNames 出专色版")
@@ -3160,6 +3242,11 @@ class MainWindow(QMainWindow):
         delta = info.get("delta_e") if isinstance(info, dict) else None
         if isinstance(delta, dict):
             result["delta_e"] = {key: value for key, value in delta.items() if value is not None}
+        result["preflight"] = {
+            "errors": sum(1 for f in self._findings if f.severity == "error"),
+            "warnings": sum(1 for f in self._findings if f.severity == "warn"),
+            "findings": [f.as_dict() for f in self._findings],
+        }
         return _plain(result)
 
     def _embedded_profile_record(self) -> dict | None:
@@ -3245,6 +3332,7 @@ class MainWindow(QMainWindow):
             record["dpi"] = [dx, dy]
         if notes is not None:
             record["pipeline_notes"] = list(notes)
+        record["preflight"] = [f.as_dict() for f in self._findings]
         if isinstance(extra, dict):
             record.update(extra)
         return _plain(record)

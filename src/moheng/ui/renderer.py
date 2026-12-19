@@ -264,6 +264,7 @@ class _WorkerSignals(QObject):
     done = Signal(str, int, object, object, bool)
     failed = Signal(str, int, str)
     job_done = Signal(int, object, object)
+    result = Signal(int, object)
 
 
 class _RenderTask(QRunnable):
@@ -310,6 +311,27 @@ class _JobTask(QRunnable):
         self.signals.job_done.emit(self.token, channels, info)
 
 
+class _CallableTask(QRunnable):
+    """Run an arbitrary callable and emit its result on the GUI thread."""
+
+    def __init__(self, token: int, fn, signals, is_current) -> None:
+        super().__init__()
+        self.token = token
+        self._fn = fn
+        self.signals = signals
+        self._is_current = is_current
+
+    def run(self) -> None:  # pragma: no cover - exercised in GUI smoke tests
+        if not self._is_current("generic", self.token):
+            return
+        try:
+            result = self._fn()
+        except Exception as exc:
+            self.signals.failed.emit("generic", self.token, str(exc))
+            return
+        self.signals.result.emit(self.token, result)
+
+
 class RenderManager(QObject):
     """Dispatch crop renders to a small thread pool and cache RGB results."""
 
@@ -317,6 +339,8 @@ class RenderManager(QObject):
     failed = Signal(str, int, str)
     # Generic pipeline job: (token, channels, info)
     job_done = Signal(int, object, object)
+    # Generic callable result: (token, arbitrary object)
+    result = Signal(int, object)
 
     def __init__(self, parent=None, max_threads: int = 2) -> None:
         super().__init__(parent)
@@ -324,6 +348,7 @@ class RenderManager(QObject):
         self._signals.done.connect(self._on_done)
         self._signals.failed.connect(self._on_failed)
         self._signals.job_done.connect(self._on_job_done)
+        self._signals.result.connect(self._on_result)
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(max(1, int(max_threads)))
         self._tokens: dict[str, int] = {}
@@ -370,6 +395,21 @@ class RenderManager(QObject):
         self._pool.start(_JobTask(token, fn, self._signals, self._is_current))
         return token
 
+    def submit_callable(self, fn) -> int:
+        """Run ``fn`` off the GUI thread; its return value arrives via ``result``."""
+
+        with self._lock:
+            token = int(self._tokens.get("generic", 0)) + 1
+            self._tokens["generic"] = token
+        self._pool.start(_CallableTask(token, fn, self._signals, self._is_current))
+        return token
+
+    def _on_result(self, token: int, result) -> None:
+        with self._lock:
+            current = token == int(self._tokens.get("generic", 0))
+        if current:
+            self.result.emit(token, result)
+
     def _on_job_done(self, token: int, channels, info) -> None:
         with self._lock:
             current = token == int(self._tokens.get("proxy", 0))
@@ -382,7 +422,7 @@ class RenderManager(QObject):
 
         with self._lock:
             if kind is None:
-                for name in ("sharp", "loupe", "proxy"):
+                for name in ("sharp", "loupe", "proxy", "generic"):
                     self._tokens[name] = int(self._tokens.get(name, 0)) + 1
             else:
                 self._tokens[kind] = int(self._tokens.get(kind, 0)) + 1

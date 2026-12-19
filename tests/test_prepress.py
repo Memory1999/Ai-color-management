@@ -729,3 +729,35 @@ def test_sample_panel_is_a_movable_dialog():
     flags = panel.windowFlags()
     assert flags & Qt.WindowType.WindowCloseButtonHint
     assert flags & Qt.WindowType.WindowStaysOnTopHint
+
+
+def test_preflight_detects_tac_and_registration_black():
+    from moheng.engine.preflight import check_processed_page
+
+    channels = np.zeros((8, 8, 4), np.uint8)
+    channels[..., :4] = 220
+    findings = check_processed_page(channels, ["C", "M", "Y", "K"], 3.0)
+    codes = {f.code for f in findings}
+    assert "tac_over" in codes and "registration_black" in codes
+    clean = np.zeros((8, 8, 4), np.uint8)
+    clean[..., 0] = 30
+    assert check_processed_page(clean, ["C", "M", "Y", "K"], 3.2) == []
+
+
+def test_preflight_panel_groups_and_counts():
+    from PySide6.QtWidgets import QApplication
+    from moheng.engine.preflight import Finding
+    from moheng.ui.preflight_panel import PreflightPanel
+
+    app = QApplication.instance() or QApplication([])
+    panel = PreflightPanel()
+    findings = [
+        Finding("e1", "error", "错误1", "细节", "建议"),
+        Finding("w1", "warn", "警告1", "细节", "建议"),
+        Finding("i1", "info", "提示1", "细节", "建议"),
+    ]
+    panel.set_findings(findings)
+    assert "1 错误" in panel.summary.text() and "1 警告" in panel.summary.text()
+    assert len(panel.findings()) == 3
+    panel.set_findings([])
+    assert "通过" in panel.summary.text()
