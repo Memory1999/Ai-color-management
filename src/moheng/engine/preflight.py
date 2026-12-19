@@ -182,7 +182,7 @@ def check_pdf_document(path: str) -> list[Finding]:
                 "warn",
                 "字体可能未嵌入",
                 f"{len(missing)} 个字体未找到嵌入数据：{', '.join(missing[:6])}",
-                "在排版软件中嵌入字体后重新导出 PDF",
+                "首选回排版端嵌入字体；应急可用「工具 → PDF 字体转曲」，但缺字体会被替换，需核对字形",
             )
         )
     if rgb_pages:
@@ -214,6 +214,68 @@ def check_pdf_document(path: str) -> list[Finding]:
                 "检测到裁切框",
                 f"第 {', '.join(str(p) for p in sorted(marks_pages)[:6])} 页含 /TrimBox",
                 "出血以印厂要求为准；墨衡不修改页面几何",
+            )
+        )
+    return out
+
+
+def check_pdf_optimization(path: str) -> list[Finding]:
+    """File-optimization findings: image count, colour space, oversized pages."""
+
+    out: list[Finding] = []
+    try:
+        import pikepdf
+    except ImportError:
+        return out
+    if not path or Path(path).suffix.lower() != ".pdf":
+        return out
+    try:
+        with pikepdf.open(path) as pdf:
+            images: list[tuple[str, int, int, str]] = []
+            seen = set()
+            for page in pdf.pages:
+                resources = page.get("/Resources", None)
+                if resources is None:
+                    continue
+                xobjects = resources.get("/XObject", None)
+                if xobjects is None:
+                    continue
+                for _alias, obj in xobjects.items():
+                    try:
+                        if str(obj.get("/Subtype", "")) != "/Image":
+                            continue
+                        ident = obj.objgen
+                        if ident in seen:
+                            continue
+                        seen.add(ident)
+                        width = int(obj.get("/Width", 0))
+                        height = int(obj.get("/Height", 0))
+                        space = str(obj.get("/ColorSpace", ""))
+                        images.append((str(_alias), width, height, space))
+                    except Exception:
+                        continue
+    except Exception as exc:
+        return out
+    rgb = [item for item in images if "RGB" in item[3]]
+    huge = [item for item in images if item[1] * item[2] > 40_000_000]
+    if rgb:
+        out.append(
+            Finding(
+                "optimize_rgb_images",
+                "info",
+                f"{len(rgb)} 张 RGB 图像",
+                "RGB 图像会在输出时按印刷 ICC 转换；如需保留原图数据请确认色彩设置",
+                "在排版端转 CMYK 可避免输出时的色值漂移",
+            )
+        )
+    if huge:
+        out.append(
+            Finding(
+                "optimize_large_images",
+                "info",
+                f"{len(huge)} 张超大图像",
+                f"最大 {max(item[1] * item[2] for item in huge) / 1e6:.1f} MP，可能拖慢 RIP 与预览",
+                "在排版端按实际输出尺寸重采样（通常 300 dpi 足够）",
             )
         )
     return out
@@ -324,9 +386,10 @@ def run_preflight(
     findings: list[Finding] = []
     if include_pdf and doc_path:
         findings.extend(check_pdf_document(doc_path))
+        findings.extend(check_pdf_optimization(doc_path))
     findings.extend(check_resolution(image, min_dpi))
     findings.extend(check_processed_page(channels, channel_names, tac_limit))
     return sort_findings(findings)
 
 
-__all__ = ["Finding", "run_preflight", "sort_findings", "check_pdf_document", "check_processed_page", "check_resolution"]
+__all__ = ["Finding", "run_preflight", "sort_findings", "check_pdf_document", "check_pdf_optimization", "check_processed_page", "check_resolution"]

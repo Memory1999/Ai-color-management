@@ -356,8 +356,63 @@ def simulate_halftone(
     return _to_u8(rgb)
 
 
+def auto_assign_angles(angles: dict, min_gap: float = 15.0) -> tuple[dict, list[str]]:
+    """Reassign spot angles so every pair is at least ``min_gap`` apart.
+
+    Process angles (C/M/Y/K) are kept where possible; only spot colours that
+    collide are moved to the nearest free slot on the 0..90° circle. Returns
+    the new angle map and a human-readable list of changes.
+    """
+
+    names = [str(name) for name in (angles or {}).keys()]
+    if not names:
+        return {}, []
+    values: dict[str, float] = {}
+    for name in names:
+        try:
+            values[name] = float(angles[name]) % 90.0
+        except (TypeError, ValueError):
+            values[name] = 0.0
+    process = {"C", "M", "Y", "K"}
+    fixed = {name: value for name, value in values.items() if name.upper() in process}
+    spots = [name for name in names if name.upper() not in process]
+    # Candidate slots every 5°, plus the existing process angles.
+    candidates = [float(i) for i in range(0, 90, 5)]
+    for value in fixed.values():
+        if value not in candidates:
+            candidates.append(round(value, 3))
+    candidates.sort()
+    changes: list[str] = []
+    for name in spots:
+        current = values[name]
+        if all(_circular_distance(current, other) >= min_gap for other in fixed.values()):
+            fixed[name] = current
+            continue
+        best = None
+        best_cost = None
+        for candidate in candidates:
+            if any(_circular_distance(candidate, other) < min_gap for other in fixed.values()):
+                continue
+            cost = _circular_distance(candidate, current)
+            if best_cost is None or cost < best_cost:
+                best, best_cost = candidate, cost
+        if best is None:
+            # Too many spots to fit: keep the original; warn instead.
+            fixed[name] = current
+            changes.append(f"{name} 无法自动避开（专色过多）")
+        else:
+            fixed[name] = best
+            if abs(best - current) > 0.05:
+                changes.append(f"{name}：{current:.1f}° → {best:.1f}°")
+    # Keep process angles exactly as entered; only spot angles were changed.
+    result = {name: float(angles[name]) if name in process else float(fixed[name]) for name in names}
+    remaining = [warning for warning in moire_warnings(result) if "小于 15°" in warning]
+    return result, changes + remaining
+
+
 __all__ = [
     "default_angles",
+    "auto_assign_angles",
     "moire_warnings",
     "simulate_halftone",
     "assign_screen_angles",

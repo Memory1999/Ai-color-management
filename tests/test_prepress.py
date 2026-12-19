@@ -761,3 +761,53 @@ def test_preflight_panel_groups_and_counts():
     assert len(panel.findings()) == 3
     panel.set_findings([])
     assert "通过" in panel.summary.text()
+
+
+def test_auto_assign_angles_removes_moire():
+    from moheng.engine.screen import auto_assign_angles, moire_warnings
+
+    angles = {"C": 165.0, "M": 45.0, "Y": 0.0, "K": 105.0, "PANTONE P 111-14 C": 0.0}
+    assert moire_warnings(angles)
+    fixed, changes = auto_assign_angles(angles)
+    assert not moire_warnings(fixed)
+    assert fixed["C"] == 165.0 and fixed["M"] == 45.0  # process angles intact
+    assert fixed["PANTONE P 111-14 C"] != 0.0
+    assert changes
+
+
+def test_recommend_trap_mm_depends_on_paper():
+    from moheng.engine.trap import recommend_trap_mm
+
+    coated, _ = recommend_trap_mm("coated", 150, 2540)
+    news, _ = recommend_trap_mm("newsprint", 150, 2540)
+    assert 0.05 <= coated <= 0.12
+    assert news > coated
+
+
+def test_gray_balance_stats_detects_cast():
+    from moheng.engine.ink import gray_balance_stats
+
+    channels = np.zeros((20, 20, 4), np.uint8)
+    channels[..., 0] = 80  # slight cyan cast, still within neutral tolerance
+    channels[..., 1] = 68
+    channels[..., 2] = 68
+    result = gray_balance_stats(channels)
+    assert result["count"] > 16 and result["c"] > result["m"]
+
+
+def test_outline_pdf_fonts_with_real_ghostscript(tmp_path):
+    import shutil
+    import pikepdf
+    from moheng.io.pdf import outline_pdf_fonts, find_ghostscript
+
+    if not find_ghostscript():
+        pytest.skip("Ghostscript not available")
+    source = tmp_path / "in.pdf"
+    target = tmp_path / "out.pdf"
+    pdf = pikepdf.new()
+    pdf.add_blank_page(page_size=(72, 72))
+    pdf.save(source)
+    ok, message = outline_pdf_fonts(str(source), str(target))
+    assert ok and target.exists(), message
+    with pikepdf.open(target) as check:
+        assert len(check.pages) == 1

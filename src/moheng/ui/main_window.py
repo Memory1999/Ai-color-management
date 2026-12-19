@@ -13,6 +13,7 @@ import hashlib
 import json
 import numbers
 import os
+import time
 import traceback
 from contextlib import contextmanager
 from pathlib import Path
@@ -55,14 +56,16 @@ from PySide6.QtWidgets import (
 from moheng.engine.compensation import parse_tvi_csv, tvi_curve_from_midtone
 from moheng.engine.convert import inspect_icc
 from moheng.engine.curves import preset_highlight, preset_linear, preset_midtone, preset_shadow
-from moheng.engine.ink import coverage_stats
+from moheng.engine.ink import coverage_stats, gray_balance_stats
 from moheng.engine.pipeline import apply_pipeline
 from moheng.engine.preflight import Finding, run_preflight
 from moheng.engine.preview import composite_rgb, separation_view, tac_heatmap_rgb
 from moheng.engine.screen import moire_warnings, simulate_halftone
+from moheng.engine.trap import recommend_trap_mm
 from moheng.io.export import export_cmyk_tiff
 from moheng.io.localfile import needs_download
 from moheng.io.load import inspect_document, load_page
+from moheng.io.pdf import outline_pdf_fonts
 from moheng.io.resample import clamp_view_dpi, resample_working, resolve_export_dpi, safe_preview_dpi
 from moheng.model import DocumentInfo, WorkingImage, default_job_params
 from moheng.ui.curve_editor import CurveEditor
@@ -664,6 +667,8 @@ class MainWindow(QMainWindow):
         tools_menu = self.menuBar().addMenu("工具")
         self.act_preflight = tools_menu.addAction("运行预检…")
         self.act_preflight.setShortcut(QKeySequence("F9"))
+        self.act_history = tools_menu.addAction("作业历史…")
+        self.act_outline = tools_menu.addAction("PDF 字体转曲…")
 
         help_menu = self.menuBar().addMenu("帮助")
         self.act_guide = help_menu.addAction("使用说明…")
@@ -696,6 +701,74 @@ class MainWindow(QMainWindow):
                 self.toolbox.setCurrentIndex(index)
                 break
         self._run_preflight()
+
+    def _show_job_history(self, _checked: bool = False) -> None:
+        """Show the local export history (last 20 jobs)."""
+
+        settings = self._preset_settings()
+        jobs = list(settings.value("moheng/job_history", []) or [])
+        dialog = QDialog(self)
+        dialog.setWindowTitle("作业历史（最近 20 次导出）")
+        dialog.resize(720, 460)
+        layout = QVBoxLayout(dialog)
+        browser = QTextBrowser()
+        if not jobs:
+            browser.setHtml("<p>还没有导出记录。导出 TIFF 或参数 JSON 后会自动记录。</p>")
+        else:
+            rows = ["<h3>作业历史</h3><ul>"]
+            for job in jobs:
+                if not isinstance(job, dict):
+                    continue
+                tac = job.get("max_tac")
+                tac_text = f"{float(tac) * 100:.0f}%" if tac is not None else "—"
+                rows.append(
+                    f"<li><b>{job.get('time', '')}</b> {Path(str(job.get('file', ''))).name}<br>"
+                    f"<span style='color:#9a958c'>源文件：{Path(str(job.get('source', ''))).name} · "
+                    f"最大 TAC {tac_text} · 预检警告 {job.get('preflight_warnings', 0)}</span></li>"
+                )
+            rows.append("</ul>")
+            browser.setHtml("".join(rows))
+        layout.addWidget(browser)
+        close = QPushButton("关闭")
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
+        dialog.exec()
+
+    def _outline_fonts(self, _checked: bool = False) -> None:
+        """Convert the current PDF's text to outlines via Ghostscript."""
+
+        doc = self._doc
+        if doc is None or (doc.kind or "").lower() != "pdf":
+            QMessageBox.information(self, "PDF 字体转曲", "请先打开一个 PDF 文件。")
+            return
+        answer = QMessageBox.warning(
+            self,
+            "PDF 字体转曲",
+            "转曲后文字变成矢量图形，不能再搜索或编辑。\n\n"
+            "重要：如果字体既未嵌入 PDF、本机也没有安装，Ghostscript 会用替代字体，"
+            "字形可能改变。请务必在输出前核对转曲后的文字形状。\n\n"
+            "继续吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        source = str(doc.path)
+        suggestion = str(Path(source).with_name(Path(source).stem + "_转曲.pdf"))
+        target, _selected = QFileDialog.getSaveFileName(self, "转曲 PDF 另存为", suggestion, "PDF (*.pdf)")
+        if not target:
+            return
+        if Path(target).suffix.lower() != ".pdf":
+            target += ".pdf"
+        self.statusBar().showMessage("正在转曲，请稍候…")
+        QApplication.processEvents()
+        ok, message = outline_pdf_fonts(source, target)
+        if ok:
+            QMessageBox.information(self, "转曲完成", message)
+            self.statusBar().showMessage(f"已生成 {Path(target).name}", 6000)
+        else:
+            QMessageBox.warning(self, "转曲失败", message)
+            self.statusBar().clearMessage()
 
     def _show_troubleshoot(self, _checked: bool = False) -> None:
         """Show only the troubleshooting section of the guide."""
@@ -1040,6 +1113,9 @@ class MainWindow(QMainWindow):
             self._ink_values[key] = value
         self.ink_numbers.setVisible(False)
         layout.addWidget(self.ink_numbers)
+        self.gray_balance_label = _hint("灰平衡：—")
+        self.gray_balance_label.setWordWrap(True)
+        layout.addWidget(self.gray_balance_label)
         layout.addStretch(1)
 
     def _build_curve_page(self) -> None:
@@ -1222,6 +1298,17 @@ class MainWindow(QMainWindow):
         width_layout.addWidget(self.trap_um)
         form.addRow("陷印宽度", width_row)
         layout.addLayout(form)
+        self.trap_paper = QComboBox()
+        self.trap_paper.addItem("涂布纸 / 铜版纸", "coated")
+        self.trap_paper.addItem("非涂布纸 / 胶版纸", "uncoated")
+        self.trap_paper.addItem("新闻纸", "newsprint")
+        self.trap_recommend = QPushButton("按纸张自动推荐陷印量")
+        self.trap_recommend.setToolTip("按纸张类型与加网线数给出陷印起点，仅作参考，以印厂实测为准。")
+        self.trap_recommend.clicked.connect(self._auto_trap)
+        layout.addWidget(self.trap_paper)
+        layout.addWidget(self.trap_recommend)
+        self.trap_note = _hint("陷印量仅为起点。最终值请按印厂要求与打样实测确定。")
+        layout.addWidget(self.trap_note)
         layout.addWidget(QLabel("参与陷印的颜色"))
         self.trap_colors = QWidget()
         self.trap_color_layout = QVBoxLayout(self.trap_colors)
@@ -1272,6 +1359,8 @@ class MainWindow(QMainWindow):
         self.act_export_params.triggered.connect(self._export_params)
         self.act_quit.triggered.connect(self.close)
         self.act_preflight.triggered.connect(self._show_preflight)
+        self.act_history.triggered.connect(self._show_job_history)
+        self.act_outline.triggered.connect(self._outline_fonts)
         self.act_guide.triggered.connect(self._show_guide)
         self.act_first_run.triggered.connect(self._show_first_run)
         self.act_intro.triggered.connect(self._show_troubleshoot)
@@ -1969,6 +2058,18 @@ class MainWindow(QMainWindow):
 
     def _refresh_trap_um(self, mm: float) -> None:
         self.trap_um.setText(f"{float(mm) * 1000.0:.0f} μm")
+
+    def _auto_trap(self, _checked: bool = False) -> None:
+        paper = self.trap_paper.currentData() or "coated"
+        lpi = float((self._params or {}).get("screen_lpi") or 150.0)
+        dpi = float((self._params or {}).get("screen_plate_dpi") or 2540)
+        value, note = recommend_trap_mm(paper, lpi, dpi)
+        self.trap_width.setValue(value)
+        if self._params is not None:
+            self._params["trap_mm"] = value
+        self.trap_note.setText(note)
+        self._schedule()
+        self.statusBar().showMessage(f"已套用陷印推荐 {value:.2f} mm", 4000)
 
     def _on_trap_width(self, value: float) -> None:
         self._refresh_trap_um(value)
@@ -2854,6 +2955,19 @@ class MainWindow(QMainWindow):
         self.ink_hint.setText(f"以下为当前预览图的油墨覆盖。超限按总墨量 {limit_pct:.0f}% 计算。")
         self.ink_hint.setStyleSheet("color: #9a958c;")
         self.ink_numbers.setVisible(True)
+        # Grey-axis balance (P1): CMY equality on near-neutral pixels.
+        try:
+            gb = gray_balance_stats(np.ascontiguousarray(image[:, :, :4]))
+            if gb["count"]:
+                spread = (gb["spread"] or 0.0) * 100.0
+                self.gray_balance_label.setText(
+                    f"灰平衡（{gb['count']} 个中性像素）：C {gb['c'] * 100:.1f}% · "
+                    f"M {gb['m'] * 100:.1f}% · Y {gb['y'] * 100:.1f}% · 平均偏差 {spread:.1f}%"
+                )
+            else:
+                self.gray_balance_label.setText("灰平衡：没有足够的中性灰像素可统计")
+        except Exception:
+            self.gray_balance_label.setText("灰平衡：统计失败")
 
     def _update_convert_note(self) -> None:
         lines = _note_lines(self._notes)
@@ -3337,6 +3451,29 @@ class MainWindow(QMainWindow):
             record.update(extra)
         return _plain(record)
 
+    def _archive_job(self, path: str, record: dict) -> None:
+        """Keep a lightweight local history of exported jobs (P1)."""
+
+        try:
+            settings = self._preset_settings()
+            jobs = list(settings.value("moheng/job_history", []) or [])
+            verification = record.get("verification") if isinstance(record.get("verification"), dict) else {}
+            stats = verification or record
+            jobs.insert(
+                0,
+                {
+                    "time": time.strftime("%Y-%m-%d %H:%M"),
+                    "file": path,
+                    "source": str(self._image.source_path) if self._image else "",
+                    "dpi": record.get("dpi") or stats.get("dpi"),
+                    "max_tac": stats.get("max_tac"),
+                    "preflight_warnings": sum(1 for f in self._findings if f.severity == "warn"),
+                },
+            )
+            settings.setValue("moheng/job_history", jobs[:20])
+        except Exception:
+            pass
+
     def _write_json(self, path: str, notes: list[str] | None = None, extra: dict | None = None) -> None:
         record = self._job_record(notes, extra)
         payload = json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
@@ -3345,6 +3482,7 @@ class MainWindow(QMainWindow):
         try:
             temp.write_text(payload, encoding="utf-8")
             os.replace(temp, destination)
+            self._archive_job(str(destination), record)
         except Exception:
             try:
                 temp.unlink(missing_ok=True)

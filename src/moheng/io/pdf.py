@@ -1026,3 +1026,52 @@ def _pdf_text(value) -> str:
     if text.startswith("(") and text.endswith(")"):
         text = text[1:-1]
     return text.strip()
+
+
+def outline_pdf_fonts(path: str, output_path: str) -> tuple[bool, str]:
+    """Convert text in a PDF to vector outlines with Ghostscript.
+
+    Uses ``-dNoOutputFonts`` (Ghostscript 9.15+): glyphs become vector paths
+    and no font dictionaries remain in the output. IMPORTANT: if a font is
+    neither embedded in the source nor installed on this Mac, Ghostscript
+    substitutes a different font, so the glyph shapes may change. The caller
+    must warn the operator and verify the result.
+
+    Returns ``(ok, message)``. The output file is only written on success.
+    """
+
+    gs = find_ghostscript()
+    if not gs:
+        return False, "未找到 Ghostscript。请先运行 install-ghostscript.sh 安装。"
+    source = os.path.abspath(path)
+    target = os.path.abspath(output_path)
+    if not os.path.isfile(source):
+        return False, "源文件不存在。"
+    if os.path.exists(target) and os.path.samefile(source, target):
+        return False, "不能覆盖源文件。"
+    command = [
+        gs,
+        "-dNOPAUSE",
+        "-dBATCH",
+        "-dSAFER",
+        "-sDEVICE=pdfwrite",
+        "-dNoOutputFonts",
+        "-dCompatibilityLevel=1.4",
+        "-dAutoRotatePages=/None",
+        "-dColorConversionStrategy=/LeaveColorUnchanged",
+        "-dPreserveOverprintSettings=true",
+        f"-sOutputFile={target}",
+        source,
+    ]
+    try:
+        import subprocess
+
+        result = subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180
+        )
+    except Exception as exc:
+        return False, f"Ghostscript 调用失败：{exc}"
+    if result.returncode != 0 or not os.path.isfile(target):
+        detail = result.stderr.decode("utf-8", "replace")[-400:]
+        return False, f"转曲失败：{detail or '未知错误'}"
+    return True, "已生成转曲 PDF。请核对文字形状是否正确（缺失字体可能被替换）。"

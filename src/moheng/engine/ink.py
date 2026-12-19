@@ -485,6 +485,38 @@ def delta_e_stats(before_uint8: np.ndarray, after_uint8: np.ndarray, profile_byt
         return failed
 
 
+def gray_balance_stats(cmyk_uint8: np.ndarray, tolerance: float = 0.06) -> dict:
+    """CMY balance on near-neutral pixels of a processed CMYK page.
+
+    A neutral patch should have C≈M≈Y; the returned means and spread show
+    which process ink dominates the grey axis. Pure K is excluded so the
+    statistic reflects the chromatic inks that must be balanced.
+    """
+
+    arr = np.asarray(cmyk_uint8)
+    if arr.ndim != 3 or arr.shape[-1] < 4:
+        return {"count": 0, "c": None, "m": None, "y": None, "spread": None}
+    cmy = arr[..., :3].astype(np.float64) / 255.0
+    k = arr[..., 3].astype(np.float64) / 255.0
+    # Candidate neutrals: chromatic inks close to each other and not paper.
+    spread = np.max(cmy, axis=-1) - np.min(cmy, axis=-1)
+    mask = (spread <= float(tolerance)) & (np.mean(cmy, axis=-1) > 0.02)
+    if k.size:
+        mask &= k < 0.95
+    count = int(np.count_nonzero(mask))
+    if count < 16:
+        return {"count": count, "c": None, "m": None, "y": None, "spread": None}
+    values = cmy[mask]
+    means = np.mean(values, axis=0)
+    return {
+        "count": count,
+        "c": float(means[0]),
+        "m": float(means[1]),
+        "y": float(means[2]),
+        "spread": float(np.mean(values.max(axis=-1) - values.min(axis=-1))),
+    }
+
+
 __all__ = [
     "coverage_stats",
     "tac_heatmap",
@@ -493,4 +525,5 @@ __all__ = [
     "gray_axis_black_lut",
     "delta_e_2000",
     "delta_e_stats",
+    "gray_balance_stats",
 ]

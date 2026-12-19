@@ -185,4 +185,41 @@ def apply_trap(
     return np.ascontiguousarray(out, dtype=np.uint8)
 
 
-__all__ = ["apply_trap", "trap_radius_px"]
+def recommend_trap_mm(
+    paper: str = "coated", lpi: float = 150.0, dpi: float = 2540.0
+) -> tuple[float, str]:
+    """Suggest a trapping width from paper stock and screen ruling.
+
+    Returns ``(mm, explanation)``. These are industry starting points, not a
+    press fingerprint; the print shop's own trapping spec always wins.
+    """
+
+    base = {
+        "coated": 0.08,
+        "uncoated": 0.15,
+        "newsprint": 0.20,
+    }.get(str(paper).lower(), 0.10)
+    # Finer screens need a slightly smaller trap; coarse screens a larger one.
+    try:
+        ruling = float(lpi)
+        if ruling > 0:
+            factor = 150.0 / ruling
+            factor = min(1.3, max(0.7, factor))
+            base *= factor
+    except (TypeError, ValueError):
+        pass
+    base = round(min(0.30, max(0.03, base)), 2)
+    try:
+        pixels = float(base) * float(dpi) / 25.4
+    except (TypeError, ValueError):
+        pixels = 0.0
+    label = {
+        "coated": "涂布纸",
+        "uncoated": "非涂布纸",
+        "newsprint": "新闻纸",
+    }.get(str(paper).lower(), "通用")
+    note = f"{label}，{lpi:.0f} lpi 建议 {base:.2f} mm（约 {pixels:.0f} 像素 @ {dpi:.0f} dpi）。仅作起点，以印厂实测为准。"
+    return base, note
+
+
+__all__ = ["apply_trap", "trap_radius_px", "recommend_trap_mm"]

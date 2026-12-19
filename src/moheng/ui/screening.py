@@ -11,13 +11,14 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QRadioButton,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
-from moheng.engine.screen import assign_screen_angles
+from moheng.engine.screen import assign_screen_angles, auto_assign_angles, moire_warnings
 
 _ROWS = ("C", "M", "Y", "K")
 _ROW_LABELS = {
@@ -54,6 +55,7 @@ class ScreeningPanel(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._names: list[str] = ["C", "M", "Y", "K"]
+        self._angle_overrides: dict[str, float] = {}
         self._block = False
         self._last_assignment = {row: row for row in _ROWS}
         self._row_angle = {row: float(angle) for row, angle in zip(_ROWS, _CLASSIC)}
@@ -104,6 +106,10 @@ class ScreeningPanel(QWidget):
                 feature = 14
             self._set_combo(self.feature_combo, feature)
             assignment = params.get("screen_assignment") or {row: row for row in _ROWS}
+            self._angle_overrides = {
+                str(name): float(value)
+                for name, value in (params.get("spot_angle_overrides") or {}).items()
+            }
             angles = params.get("screen_angles") or {}
             spec_angles = _CLASSIC if system != "founder" else _FOUNDER
             for row, fallback in zip(_ROWS, spec_angles):
@@ -149,13 +155,19 @@ class ScreeningPanel(QWidget):
         params["screen_object_policy"] = "use" if self.object_use.isChecked() else "ignore"
         params["screen_optimize_step"] = bool(self.step_box.isChecked())
         params["screen_frequency_policy"] = "document" if self.freq_document.isChecked() else "override"
-        params["screen_angles"] = assign_screen_angles(
+        angles = assign_screen_angles(
             names,
             system=system,
             assignment=assignment,
             cycle=cycle,
             angle_set=tuple(self._row_angle[row] for row in _ROWS),
         )
+        # Spot angles fixed by the auto-moire command override the cycle.
+        for name, value in self._angle_overrides.items():
+            if name in angles:
+                angles[name] = float(value)
+        params["screen_angles"] = angles
+        params["spot_angle_overrides"] = dict(self._angle_overrides)
         self._refresh_spots()
 
     def _build(self) -> None:
@@ -313,6 +325,10 @@ class ScreeningPanel(QWidget):
         self.moire_label.setWordWrap(True)
         self.moire_label.setObjectName("hint")
         angle_layout.addWidget(self.moire_label)
+        self.auto_angle_button = QPushButton("自动避开撞网")
+        self.auto_angle_button.setToolTip("重新分配专色网角，使各色网角间距至少 15°")
+        self.auto_angle_button.clicked.connect(self.auto_fix_moire)
+        angle_layout.addWidget(self.auto_angle_button)
         root.addWidget(angle_box)
 
         self.system_combo.currentIndexChanged.connect(self._on_system)
@@ -366,6 +382,32 @@ class ScreeningPanel(QWidget):
             if index >= 0:
                 combo.setCurrentIndex(index)
             combo.blockSignals(False)
+
+    def auto_fix_moire(self) -> None:
+        """Move spot angles off the process angles to avoid moiré."""
+
+        names = self._names_for_angles()
+        angles = assign_screen_angles(
+            names,
+            system=str(self.system_combo.currentData() or "classic"),
+            assignment=self._assignment(),
+            cycle=self._cycle_values(),
+            angle_set=tuple(self._row_angle[row] for row in _ROWS),
+        )
+        for name, value in self._angle_overrides.items():
+            if name in angles:
+                angles[name] = value
+        fixed, changes = auto_assign_angles(angles)
+        for name in names:
+            if name.upper() not in {"C", "M", "Y", "K"}:
+                self._angle_overrides[name] = fixed[name]
+        remaining = moire_warnings(fixed)
+        if remaining:
+            self.set_moire("\n".join(remaining) + "\n（专色过多，无法全部避开）", True)
+        else:
+            detail = "；".join(changes) if changes else "网角已经足够分散"
+            self.set_moire(f"✓ 已自动避开撞网。{detail}", False)
+        self._emit()
 
     def _cycle_values(self) -> list[float]:
         return [float(angle) for angle, box in self._cycle_boxes if box.isChecked()]
