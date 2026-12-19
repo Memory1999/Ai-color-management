@@ -254,6 +254,7 @@ def compose_crop(
             names,
             downsample=spec.screen_dpi is None,
             spot_colors=spec.spot_colors,
+            modulation=str(params.get("screen_modulation") or "am"),
         )
         return rgb, magnified
     raise ValueError("未知视图")

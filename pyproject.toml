@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "moheng"
-version = "0.4.2"
+version = "0.4.3"
 description = "墨衡：macOS 印前色彩工作站"
 readme = "README.md"
 requires-python = ">=3.11"

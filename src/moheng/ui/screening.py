@@ -36,6 +36,7 @@ _DOTS = (
     ("方形点", "square"),
     ("线形网", "line"),
 )
+_MODULATIONS = (("调幅网 AM", "am"), ("调频网 FM", "fm"))
 _PLATES = (1270, 2400, 2540, 4000)
 _LPI_PRESETS = (133, 150, 175, 200)
 _FEATURES = (10, 14, 20)
@@ -87,6 +88,8 @@ class ScreeningPanel(QWidget):
             if dot == "elliptical":
                 dot = "ellipse"
             self._set_combo(self.dot_combo, dot)
+            modulation = str(params.get("screen_modulation") or "am")
+            self._set_combo(self.modulation_combo, modulation if modulation in {"am", "fm"} else "am")
             plate = int(round(float(params.get("screen_plate_dpi") or 2540)))
             if self.plate_combo.findData(plate) < 0:
                 plate = 2540
@@ -137,6 +140,7 @@ class ScreeningPanel(QWidget):
         names = self._names_for_angles()
         params["screen_system"] = system
         params["screen_dot"] = self.dot_combo.currentData() or "round-square"
+        params["screen_modulation"] = self.modulation_combo.currentData() or "am"
         params["screen_plate_dpi"] = int(self.plate_combo.currentData() or 2540)
         params["screen_lpi"] = float(self.lpi_spin.value())
         params["screen_feature_um"] = int(self.feature_combo.currentData() or 14)
@@ -177,6 +181,11 @@ class ScreeningPanel(QWidget):
         self.system_combo.addItem("IS 方正", "founder")
         self.system_combo.addItem("自定义", "custom")
         form.addRow("加网系统", self.system_combo)
+
+        self.modulation_combo = QComboBox()
+        for label, data in _MODULATIONS:
+            self.modulation_combo.addItem(label, data)
+        form.addRow("加网方式", self.modulation_combo)
 
         self.dot_combo = QComboBox()
         for label, data in _DOTS:

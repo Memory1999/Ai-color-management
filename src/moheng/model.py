@@ -82,6 +82,7 @@ def default_job_params(channel_names: list[str]) -> dict:
         "screen_system": "classic",  # classic | founder | custom
         "screen_lpi": 150.0,
         "screen_dot": "round-square",  # round | round-square | ellipse | square | line
+        "screen_modulation": "am",  # am (clustered dot) | fm (stochastic)
         "screen_plate_dpi": 2540,
         "screen_feature_um": 14,
         "screen_angles": _default_screen_angles(names),

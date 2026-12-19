@@ -10,23 +10,29 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QDialog,
     QHeaderView,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
-    QWidget,
 )
 
 
-class SamplePanel(QWidget):
-    """Non-modal, always-on-top list of sampled ink values."""
+class SamplePanel(QDialog):
+    """Non-modal, movable, closable, always-on-top list of sampled ink values."""
 
     def __init__(self, parent=None) -> None:
+        # A QDialog gets a real title bar, dragging and a close button. The
+        # previous QWidget child had none and sat glued to the main window.
         super().__init__(parent)
         self.setWindowTitle("取样点")
         self.setObjectName("samplePanel")
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
         self.resize(560, 300)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)

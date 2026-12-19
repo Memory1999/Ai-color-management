@@ -247,8 +247,9 @@ def simulate_halftone(
     channel_names,
     downsample: bool = True,
     spot_colors: dict | None = None,
+    modulation: str = "am",
 ) -> np.ndarray:
-    """Clustered-dot AM preview composited to uint8 RGB.
+    """AM (clustered-dot) or FM (stochastic) halftone preview to uint8 RGB.
 
     ``period = dpi / lpi`` pixels. Each channel's grid is rotated by its screen
     angle. Round uses Euclidean radius, ellipse a scaled-x radius, square
@@ -288,28 +289,37 @@ def simulate_halftone(
     xx = xx.astype(np.float32)
     yy = yy.astype(np.float32)
 
+    is_fm = str(modulation or "am").lower() in {"fm", "stochastic", "调频"}
+
     binaries: list[np.ndarray] = []
     for index in range(count):
         name = names[index]
-        angle = angles.get(name)
-        if angle is None:
-            angle = default_angles([name])[name]
-        theta = np.float32(math.radians(float(angle)))
-        cos_t = np.float32(math.cos(float(theta)))
-        sin_t = np.float32(math.sin(float(theta)))
-        xr = xx * cos_t + yy * sin_t
-        yr = -xx * sin_t + yy * cos_t
-        cell_x = np.remainder(xr, np.float32(period)) / np.float32(period)
-        cell_y = np.remainder(yr, np.float32(period)) / np.float32(period)
-        du = cell_x - np.float32(0.5)
-        dv = cell_y - np.float32(0.5)
         tone = tones[..., index]
-        if kind == "round-square":
-            coverage = _round_square_coverage(du, dv, tone)
+        if is_fm:
+            # Stochastic screen: a fixed per-channel threshold field. Each ink
+            # gets its own seed so the FM dots do not land on top of each other.
+            rng = np.random.default_rng(1000 + index)
+            threshold = rng.random((height, width)).astype(np.float32)
+            ink = threshold < tone
         else:
-            coverage = _cell_coverage(du, dv, kind)
-        coverage = np.clip(coverage, 0.0, 1.0)
-        ink = coverage <= tone
+            angle = angles.get(name)
+            if angle is None:
+                angle = default_angles([name])[name]
+            theta = np.float32(math.radians(float(angle)))
+            cos_t = np.float32(math.cos(float(theta)))
+            sin_t = np.float32(math.sin(float(theta)))
+            xr = xx * cos_t + yy * sin_t
+            yr = -xx * sin_t + yy * cos_t
+            cell_x = np.remainder(xr, np.float32(period)) / np.float32(period)
+            cell_y = np.remainder(yr, np.float32(period)) / np.float32(period)
+            du = cell_x - np.float32(0.5)
+            dv = cell_y - np.float32(0.5)
+            if kind == "round-square":
+                coverage = _round_square_coverage(du, dv, tone)
+            else:
+                coverage = _cell_coverage(du, dv, kind)
+            coverage = np.clip(coverage, 0.0, 1.0)
+            ink = coverage <= tone
         ink = np.where(tone <= np.float32(0.0), False, ink)
         ink = np.where(tone >= np.float32(1.0), True, ink)
         binaries.append(ink.astype(np.float32))

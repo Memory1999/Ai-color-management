@@ -189,6 +189,7 @@ QSlider::handle:horizontal {
     width: 13px; margin: -5px 0; background: #5b9bd5; border-radius: 6px;
 }
 QFrame { border-color: #3a3a3e; }
+QFrame#infoField { background: #26262a; border: 1px solid #35353a; border-radius: 3px; }
 QLabel#hint { color: #9a958c; }
 QLabel#warn { color: #f08c8c; }
 QLabel#fileName { font-weight: 600; color: #f4f2ed; }
@@ -576,8 +577,22 @@ class MainWindow(QMainWindow):
         tools.setSpacing(4)
         nav_row = QHBoxLayout()
         nav_row.addWidget(self.fit_button)
-        nav_row.addWidget(self.measure_button)
         tools.addLayout(nav_row)
+        # Mutually exclusive tool modes: 鼠标 = plain pan/select, 测量 = ruler,
+        # 框选放大 = drag a rectangle to zoom. Fix for the old bug where two
+        # tools could stay on at once and swallow each other's mouse events.
+        self.mouse_button = QPushButton("鼠标")
+        self.mouse_button.setCheckable(True)
+        self.mouse_button.setChecked(True)
+        self.mouse_button.setToolTip("普通模式：拖拽平移、滚轮缩放。点击可退出其他工具。")
+        tool_row = QHBoxLayout()
+        tool_row.addWidget(self.mouse_button)
+        tool_row.addWidget(self.measure_button)
+        tools.addLayout(tool_row)
+        self._tool_group = QButtonGroup(self)
+        self._tool_group.setExclusive(True)
+        for button in (self.mouse_button, self.measure_button, self.magnifier_button):
+            self._tool_group.addButton(button)
         view_row = QHBoxLayout()
         view_row.addWidget(self.magnifier_button)
         view_row.addWidget(self.loupe_button)
@@ -587,8 +602,8 @@ class MainWindow(QMainWindow):
         self.sample_button.setToolTip("打开悬浮取样窗；Command+左键在图上取样，可记录多个点。")
         tools.addWidget(self.sample_button)
         probe_hint = _hint(
-            "取样：Command+点击记录到取样窗。测量：按住拖动读距离与角度。"
-            "框选放大：拖框后放大该区域。网点窗口：实时看该处网点。"
+            "工具三选一：鼠标（平移）/ 测量（拖尺）/ 框选放大（拖框）。"
+            "Command+点击取样到取样窗。网点窗口：实时看该处网点。"
         )
         probe_hint.setMinimumHeight(80)  # wrapped text needs room or it clips
         tools.addWidget(probe_hint)
@@ -894,8 +909,9 @@ class MainWindow(QMainWindow):
 
     def _build_info_page(self) -> None:
         layout = self._add_page("① 文件信息")
-        # Each value gets the full panel width: long paths and spot lists were
-        # elided when squeezed into a two-column QFormLayout.
+        # Each field is a tight title/value pair inside its own frame, with a
+        # larger gap between fields. A flat list of alternating labels looked
+        # like stacked text; grouping makes each field readable.
         for key, title in (
             ("path", "路径"),
             ("kind", "类型"),
@@ -909,11 +925,17 @@ class MainWindow(QMainWindow):
             ("spots", "专色"),
             ("warnings", "警告"),
         ):
+            field = QFrame()
+            field.setObjectName("infoField")
+            field_layout = QVBoxLayout(field)
+            field_layout.setContentsMargins(6, 5, 6, 6)
+            field_layout.setSpacing(2)
             caption = QLabel(title)
             caption.setObjectName("hint")
-            layout.addWidget(caption)
+            field_layout.addWidget(caption)
             value = _value_label()
-            layout.addWidget(value)
+            field_layout.addWidget(value)
+            layout.addWidget(field)
             self._info_values[key] = value
         layout.addStretch(1)
 
@@ -1086,6 +1108,11 @@ class MainWindow(QMainWindow):
         self.spot_layout.addWidget(
             _hint("点色块改颜色；「恢复」回到 PDF 里的替代色。修改只影响预览。")
         )
+        self.spot_overprint = QCheckBox("专色叠印（关掉则挖空底色）")
+        self.spot_overprint.setChecked(True)
+        self.spot_overprint.setToolTip("叠印：专色叠在下面油墨上；挖空：专色处先挖掉底色。只影响屏幕预览。")
+        self.spot_overprint.toggled.connect(self._on_spot_overprint)
+        self.spot_layout.addWidget(self.spot_overprint)
         self.spot_buttons: dict[str, QPushButton] = {}
         self.spot_reset_button = QPushButton("全部恢复默认")
         self.spot_reset_button.clicked.connect(self._reset_spot_colors)
@@ -1169,6 +1196,7 @@ class MainWindow(QMainWindow):
         self.act_first_run.triggered.connect(self._show_first_run)
         self.act_intro.triggered.connect(self._show_troubleshoot)
         self.fit_button.clicked.connect(lambda _checked=False: self.preview.fit_image())
+        self.mouse_button.toggled.connect(self._on_mouse_mode)
         self.measure_button.toggled.connect(self._on_measure)
         self.magnifier_button.toggled.connect(self._on_magnifier)
         self.loupe_button.toggled.connect(self._on_loupe_toggle)
@@ -2116,6 +2144,10 @@ class MainWindow(QMainWindow):
         result.update(self._spot_color_overrides)
         return result
 
+    def _on_spot_overprint(self, _checked: bool = False) -> None:
+        self._schedule()
+        self._schedule_sharp()
+
     def _refresh_spot_buttons(self) -> None:
         """Build one colour swatch per spot ink in the current document."""
 
@@ -2166,7 +2198,12 @@ class MainWindow(QMainWindow):
     def _proof_kwargs(self) -> dict:
         """Soft-proof arguments for ``composite_rgb`` plus spot display colours."""
 
-        kwargs: dict = {"spot_colors": self._spot_colors()}
+        kwargs: dict = {
+            "spot_colors": self._spot_colors(),
+            "spot_overprint": (
+                self.spot_overprint.isChecked() if getattr(self, "spot_overprint", None) else True
+            ),
+        }
         profile = self._proof_profile()
         if not profile:
             return kwargs
@@ -2267,6 +2304,7 @@ class MainWindow(QMainWindow):
                     str(self._params["screen_dot"]),
                     names,
                     spot_colors=self._spot_colors(),
+                    modulation=str(self._params.get("screen_modulation") or "am"),
                 )
             else:
                 return
@@ -2309,6 +2347,7 @@ class MainWindow(QMainWindow):
                 names,
                 downsample=screen_dpi is None,
                 spot_colors=self._spot_colors(),
+                modulation=str((self._params or {}).get("screen_modulation") or "am"),
             )
             return rgb, magnified
         raise ValueError("未知视图")
@@ -2350,9 +2389,20 @@ class MainWindow(QMainWindow):
             return lpi * 8.0, True
         return native, False
 
+    def _on_mouse_mode(self, checked: bool) -> None:
+        """Plain browse mode: cancel every other tool and restore panning."""
+
+        if not checked:
+            return
+        self.preview.set_measure_mode(False)
+        self.preview.set_zoom_select_enabled(False)
+        self.measure_label.setText("测量 —")
+        self.statusBar().showMessage("鼠标模式：拖拽平移、滚轮缩放", 3000)
+
     def _on_measure(self, checked: bool) -> None:
         self.preview.set_measure_mode(bool(checked))
         if checked:
+            self.preview.set_zoom_select_enabled(False)
             self.statusBar().showMessage("测量：在图上按住并拖动，读出距离与角度", 5000)
         else:
             self.measure_label.setText("测量 —")
@@ -2361,7 +2411,10 @@ class MainWindow(QMainWindow):
         # The button now means drag-to-zoom a region (Acrobat style).
         self.preview.set_zoom_select_enabled(bool(checked))
         if checked:
+            self.preview.set_measure_mode(False)
             self.statusBar().showMessage("框选放大：在画面上按住拖出一个框，松开后放大该区域", 5000)
+        else:
+            self.preview.set_zoom_select_enabled(False)
 
     def _on_loupe_toggle(self, checked: bool) -> None:
         if not checked:
@@ -2398,12 +2451,21 @@ class MainWindow(QMainWindow):
         if self._probe_lock is None:
             self.pixel_label.setText("取样：Ctrl+点击锁定")
 
+    def _on_sample_panel_closed(self, _result: int = 0) -> None:
+        """Keep the toolbar button in sync when the user closes the window."""
+
+        if self.sample_button.isChecked():
+            self.sample_button.blockSignals(True)
+            self.sample_button.setChecked(False)
+            self.sample_button.blockSignals(False)
+
     def _on_sample_toggle(self, checked: bool) -> None:
         """Show/hide the floating multi-point sample window."""
 
         if checked:
             if self._sample_panel is None:
                 self._sample_panel = SamplePanel(self)
+                self._sample_panel.finished.connect(self._on_sample_panel_closed)
             self._sample_panel.show()
             self._sample_panel.raise_()
             self.statusBar().showMessage("取样窗已打开：Command+左键在图上逐个取样", 5000)

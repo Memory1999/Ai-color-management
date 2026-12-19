@@ -619,8 +619,9 @@ def test_magnifier_toggle_and_loupe_switch():
     assert w.loupe_button.isChecked() is True
     w.magnifier_button.setChecked(True)
     assert w.preview._zoom_select_enabled is True
-    w.magnifier_button.setChecked(False)
-    assert w.preview._zoom_select_enabled is False
+    # Tools are mutually exclusive: clicking 鼠标 returns to browse mode.
+    w.mouse_button.setChecked(True)
+    assert w.preview._zoom_select_enabled is False and w.preview._measure_mode is False
     # Turning the loupe off must stop it from reappearing on pointer moves.
     w.loupe_button.setChecked(False)
     w._on_pointer(10, 10, 50, 50)
@@ -687,3 +688,44 @@ def test_curve_hover_value_interpolation():
     assert abs(editor._value_at(0.25) - 0.4) < 1e-6
     assert abs(editor._value_at(0.75) - 0.9) < 1e-6
     assert editor._value_at(0.0) == 0.0 and editor._value_at(1.0) == 1.0
+
+
+def test_fm_screening_differs_from_am_and_is_deterministic():
+    from moheng.engine.screen import simulate_halftone
+
+    cmyk = np.zeros((64, 64, 4), np.uint8)
+    cmyk[..., 0] = 128
+    am = simulate_halftone(cmyk, 150, 600, {"C": 15, "M": 75, "Y": 0, "K": 45},
+                           "round", ["C", "M", "Y", "K"], downsample=False, modulation="am")
+    fm = simulate_halftone(cmyk, 150, 600, {"C": 15, "M": 75, "Y": 0, "K": 45},
+                           "round", ["C", "M", "Y", "K"], downsample=False, modulation="fm")
+    assert am.shape == fm.shape == (64, 64, 3)
+    assert not np.array_equal(am, fm)
+    fm2 = simulate_halftone(cmyk, 150, 600, {"C": 15, "M": 75, "Y": 0, "K": 45},
+                            "round", ["C", "M", "Y", "K"], downsample=False, modulation="fm")
+    assert np.array_equal(fm, fm2)  # deterministic seeds
+
+
+def test_spot_overprint_vs_knockout_differs():
+    from moheng.engine.preview import composite_rgb
+
+    channels = np.zeros((8, 8, 5), np.uint8)
+    channels[..., 0] = 200  # heavy cyan under the spot
+    channels[..., 4] = 200  # spot coverage
+    spots = {"Gold": [255, 200, 0]}
+    over = composite_rgb(channels, ["C", "M", "Y", "K", "Gold"], spot_colors=spots, spot_overprint=True)
+    knock = composite_rgb(channels, ["C", "M", "Y", "K", "Gold"], spot_colors=spots, spot_overprint=False)
+    assert not np.array_equal(over, knock)
+
+
+def test_sample_panel_is_a_movable_dialog():
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QDialog
+    from moheng.ui.sample_panel import SamplePanel
+
+    app = QApplication.instance() or QApplication([])
+    panel = SamplePanel()
+    assert isinstance(panel, QDialog)
+    flags = panel.windowFlags()
+    assert flags & Qt.WindowType.WindowCloseButtonHint
+    assert flags & Qt.WindowType.WindowStaysOnTopHint

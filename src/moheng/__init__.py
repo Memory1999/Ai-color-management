@@ -1,6 +1,6 @@
 """墨衡 (Moheng) prepress color workstation."""
 
-version = "0.4.2"
+version = "0.4.3"
 __version__ = version
 
 __all__ = ["version", "__version__"]

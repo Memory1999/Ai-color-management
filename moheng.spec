@@ -68,13 +68,13 @@ app = BUNDLE(
     name="墨衡.app",
     icon=None,
     bundle_identifier="local.moheng.app",
-    version="0.4.2",
+    version="0.4.3",
     info_plist={
         "CFBundleName": "墨衡",
         "CFBundleDisplayName": "墨衡",
         "CFBundleIdentifier": "local.moheng.app",
-        "CFBundleShortVersionString": "0.4.2",
-        "CFBundleVersion": "0.4.2",
+        "CFBundleShortVersionString": "0.4.3",
+        "CFBundleVersion": "0.4.3",
         "NSHighResolutionCapable": True,
         "LSMinimumSystemVersion": "11.0",
         "CFBundleDocumentTypes": [

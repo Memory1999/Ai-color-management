@@ -78,6 +78,7 @@ def composite_rgb(
     intent: str = "relative",
     bpc: bool = True,
     spot_colors: dict | None = None,
+    spot_overprint: bool = True,
 ) -> np.ndarray:
     """Uint8 RGB preview.
 
@@ -88,6 +89,8 @@ def composite_rgb(
     printing condition rather than ink arithmetic. Extra spot channels use
     ``spot_colors`` (name → display RGB, for example the PDF Separation
     alternate solid) when known, otherwise they darken all display channels.
+    ``spot_overprint`` controls whether a spot multiplies over the plates
+    below (True) or knocks them out first (False).
     """
 
     arr = np.asarray(channels)
@@ -110,7 +113,7 @@ def composite_rgb(
         return np.zeros(arr.shape[:2], dtype=np.float64)
 
     if any(name in upper for name in ("C", "M", "Y", "K")):
-        proof = _soft_proof_cmyk(arr, names, proof_profile, intent, bpc, spots)
+        proof = _soft_proof_cmyk(arr, names, proof_profile, intent, bpc, spots, spot_overprint)
         if proof is not None:
             return proof
         cyan, magenta, yellow, black = plane("C"), plane("M"), plane("Y"), plane("K")
@@ -121,9 +124,10 @@ def composite_rgb(
             if name in ("C", "M", "Y", "K") or index >= arr.shape[-1]:
                 continue
             spot = arr[..., index].astype(np.float64) / 255.0
-            over = _overprint_spot(
-                np.stack((red, green, blue), axis=-1) * 255.0, spot, spots.get(name)
-            ) / 255.0
+            base = np.stack((red, green, blue), axis=-1)
+            if not spot_overprint:
+                base = base * (1.0 - spot[..., None]) + 1.0 * spot[..., None]
+            over = _overprint_spot(base * 255.0, spot, spots.get(name)) / 255.0
             red, green, blue = over[..., 0], over[..., 1], over[..., 2]
         return _to_u8(np.stack((red, green, blue), axis=-1))
 
@@ -136,7 +140,7 @@ def composite_rgb(
     return np.stack((plane_u8, plane_u8, plane_u8), axis=-1)
 
 
-def _soft_proof_cmyk(arr: np.ndarray, names, proof_profile, intent: str, bpc: bool, spots: dict) -> np.ndarray | None:
+def _soft_proof_cmyk(arr: np.ndarray, names, proof_profile, intent: str, bpc: bool, spots: dict, spot_overprint: bool = True) -> np.ndarray | None:
     """CMYK plates to sRGB through the printing profile, or None to fall back."""
 
     if not proof_profile or arr.shape[-1] < 4:
@@ -151,6 +155,8 @@ def _soft_proof_cmyk(arr: np.ndarray, names, proof_profile, intent: str, bpc: bo
         for index in range(4, arr.shape[-1]):
             name = names[index].upper() if index < len(names) else ""
             coverage = np.asarray(arr[..., index], dtype=np.float64) / 255.0
+            if not spot_overprint:
+                display = display * (1.0 - coverage[..., None]) + 255.0 * coverage[..., None]
             display = _overprint_spot(display, coverage, spots.get(name))
         return np.clip(np.rint(display), 0, 255).astype(np.uint8)
     except Exception:
