@@ -607,3 +607,39 @@ def test_preset_roundtrip_preserves_icc_bytes():
     assert decoded["tac_limit"] == 3.3 and decoded["intent"] == "relative"
     assert decoded["dest_profile"] == b"\x00ICC\xffbytes"
     w.close()
+
+
+def test_magnifier_toggle_and_loupe_switch():
+    from PySide6.QtWidgets import QApplication
+    from moheng.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    w = MainWindow()
+    assert w.magnifier_button.isChecked() is False
+    assert w.loupe_button.isChecked() is True
+    w.magnifier_button.setChecked(True)
+    assert w.preview._magnifier_enabled is True
+    w.magnifier_button.setChecked(False)
+    assert w.preview._magnifier_enabled is False and w.preview._magnifier.isHidden()
+    # Turning the loupe off must stop it from reappearing on pointer moves.
+    w.loupe_button.setChecked(False)
+    w._on_pointer(10, 10, 50, 50)
+    assert w.preview._loupe.isHidden()
+    w.close()
+
+
+def test_first_run_dialog_has_room_for_wrapped_labels():
+    from PySide6.QtWidgets import QApplication, QDialog
+    from moheng.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    w = MainWindow()
+    captured = []
+    original = QDialog.exec
+    QDialog.exec = lambda self: (captured.append((self.width(), self.height())) or 0)
+    try:
+        w._show_first_run()
+    finally:
+        QDialog.exec = original
+    assert captured and captured[0][0] >= 520 and captured[0][1] >= 400
+    w.close()

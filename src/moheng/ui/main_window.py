@@ -565,7 +565,15 @@ class MainWindow(QMainWindow):
         nav_row.addWidget(self.fit_button)
         nav_row.addWidget(self.measure_button)
         tools.addLayout(nav_row)
-        probe_hint = _hint("取样：鼠标看数值，Ctrl+点击锁定。测量：按住拖动读距离与角度。")
+        view_row = QHBoxLayout()
+        view_row.addWidget(self.magnifier_button)
+        view_row.addWidget(self.loupe_button)
+        tools.addLayout(view_row)
+        probe_hint = _hint(
+            "取样：Ctrl+点击锁定读数。测量：按住拖动读距离与角度。"
+            "放大镜：跟随光标放大。网点窗口：实时看该处网点。"
+        )
+        probe_hint.setMinimumHeight(80)  # wrapped text needs room or it clips
         tools.addWidget(probe_hint)
         left_layout.addWidget(self.file_name)
         left_layout.addWidget(self.file_meta)
@@ -728,8 +736,9 @@ class MainWindow(QMainWindow):
             self._params = default_job_params(list(self._control_names or _PROCESS))
         dialog = QDialog(self)
         dialog.setWindowTitle("首次设置向导")
-        dialog.resize(520, 360)
+        dialog.resize(540, 420)  # enough height for wrapped labels; no clipping
         layout = QVBoxLayout(dialog)
+        layout.setSpacing(10)
         layout.addWidget(_hint("三步设定常用起点。所有参数都可以在右侧面板里再改。"))
         form = _form()
         paper = QComboBox()
@@ -738,14 +747,18 @@ class MainWindow(QMainWindow):
         paper.addItem("新闻纸", "newsprint")
         paper.addItem("先不设置，我自己调", "none")
         form.addRow("纸张类型", paper)
-        icc_note = _hint("印刷 ICC 请向印刷厂索取，然后在「② 色彩转换 · ICC」里导入。")
-        form.addRow("印刷 ICC", icc_note)
         intent = QComboBox()
         intent.addItem("相对比色（推荐核对色值）", "relative")
         intent.addItem("可感知（推荐照片）", "perceptual")
         intent.addItem("饱和度", "saturation")
         form.addRow("再现意图", intent)
         layout.addLayout(form)
+        # Put the ICC note on its own row so a wrapped two-line label cannot
+        # be squeezed by QFormLayout into the next row.
+        icc_note = _hint("印刷 ICC 请向印刷厂索取，然后在「② 色彩转换 · ICC」里导入。")
+        icc_note.setMinimumHeight(40)
+        layout.addWidget(icc_note)
+        layout.addStretch(1)
         buttons = QHBoxLayout()
         apply = QPushButton("应用这些起点")
         cancel = QPushButton("取消")
@@ -825,6 +838,13 @@ class MainWindow(QMainWindow):
         self.measure_button = QPushButton("测量")
         self.measure_button.setCheckable(True)
         self.measure_button.setToolTip("标尺：在图上按住拖动测量距离与角度（毫米）。再点一次退出。")
+        self.magnifier_button = QPushButton("放大镜")
+        self.magnifier_button.setCheckable(True)
+        self.magnifier_button.setToolTip("像 Acrobat 一样跟随光标局部放大当前画面。再点一次关闭。")
+        self.loupe_button = QPushButton("网点窗口")
+        self.loupe_button.setCheckable(True)
+        self.loupe_button.setChecked(True)
+        self.loupe_button.setToolTip("鼠标处的实时网点窗口（按印版分辨率）。关掉后不再弹出。")
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(spacer)
@@ -1116,6 +1136,8 @@ class MainWindow(QMainWindow):
         self.act_intro.triggered.connect(self._show_troubleshoot)
         self.fit_button.clicked.connect(lambda _checked=False: self.preview.fit_image())
         self.measure_button.toggled.connect(self._on_measure)
+        self.magnifier_button.toggled.connect(self._on_magnifier)
+        self.loupe_button.toggled.connect(self._on_loupe_toggle)
         self.preview.measured.connect(self._on_measured)
         self.guide_button.clicked.connect(self._show_guide)
         self.preview.zoom_changed.connect(self._on_zoom)
@@ -1782,8 +1804,10 @@ class MainWindow(QMainWindow):
         self._update_moire()
         self._schedule()
         self._schedule_sharp()
-        if self._loupe_at is not None:
-            self._loupe_timer.start(40)
+        if self._loupe_at is not None and (
+            getattr(self, "loupe_button", None) is None or self.loupe_button.isChecked()
+        ):
+            self._loupe_timer.start()
 
     def _set_trap_widgets(self, params: dict) -> None:
         mm = float(params.get("trap_mm") or 0.0)
@@ -2246,6 +2270,22 @@ class MainWindow(QMainWindow):
         else:
             self.measure_label.setText("测量 —")
 
+    def _on_magnifier(self, checked: bool) -> None:
+        self.preview.set_magnifier_enabled(bool(checked))
+        if checked:
+            self.statusBar().showMessage("放大镜：跟随光标局部放大当前画面", 4000)
+        elif self._loupe_at is not None:
+            # magnifier and loupe can both be on; hiding one does not affect the other
+            pass
+
+    def _on_loupe_toggle(self, checked: bool) -> None:
+        if not checked:
+            self._loupe_timer.stop()
+            self._loupe_token += 1
+            self.preview.hide_loupe()
+        elif self._loupe_at is not None:
+            self._loupe_timer.start()
+
     def _on_measured(self, length_mm: float, angle_deg: float) -> None:
         self.measure_label.setText(f"测量 {length_mm:.2f} mm · {angle_deg:.1f}°")
 
@@ -2260,7 +2300,10 @@ class MainWindow(QMainWindow):
             self.preview.hide_loupe()
             return
         self._loupe_at = (float(scene_x), float(scene_y), float(view_x), float(view_y))
-        self._loupe_timer.start()
+        if getattr(self, "loupe_button", None) is None or self.loupe_button.isChecked():
+            self._loupe_timer.start()
+        else:
+            self.preview.hide_loupe()
 
     def _on_pointer_left(self) -> None:
         self._loupe_at = None

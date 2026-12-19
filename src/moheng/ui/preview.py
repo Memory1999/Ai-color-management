@@ -82,6 +82,35 @@ class _Loupe(QFrame):
         self.hide()
 
 
+class _Magnifier(QFrame):
+    """Acrobat-style local magnifier: a crop of the current view, enlarged.
+
+    Unlike the dot loupe this shows the actual on-screen pixels around the
+    cursor, so it works in every view mode (composite, separation, TAC).
+    """
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("magnifier")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setStyleSheet(
+            "QFrame#magnifier { background: #1b1b1e; border: 2px solid #5b9bd5; "
+            "border-radius: 4px; }"
+            "QLabel { color: #f4f2ed; background: transparent; }"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 4, 6, 6)
+        layout.setSpacing(4)
+        self.caption = QLabel("放大镜 4×")
+        self.caption.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.image = QLabel()
+        self.image.setFixedSize(220, 220)
+        self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.caption)
+        layout.addWidget(self.image)
+        self.hide()
+
+
 class PreviewView(QGraphicsView):
     """Wheel zooms around the cursor. Drag pans. zoom_changed reports the scale."""
 
@@ -132,6 +161,9 @@ class PreviewView(QGraphicsView):
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
         self._loupe = _Loupe(self.viewport())
+        self._magnifier = _Magnifier(self.viewport())
+        self._magnifier_enabled = False
+        self._magnifier_factor = 4.0
         # Ruler: press to set the first point, drag to the second, release to
         # keep the reading. mm_per_px is set from the page size by the window.
         self._measure_mode = False
@@ -274,6 +306,54 @@ class PreviewView(QGraphicsView):
         self._overlay.setTransform(QTransform.fromScale(sx, sy))
         self._overlay.setVisible(True)
 
+    def set_magnifier_enabled(self, enabled: bool) -> None:
+        self._magnifier_enabled = bool(enabled)
+        if not self._magnifier_enabled:
+            self._magnifier.hide()
+
+    def set_magnifier_factor(self, factor: float) -> None:
+        try:
+            value = float(factor)
+            if 2.0 <= value <= 8.0:
+                self._magnifier_factor = value
+                self._magnifier.caption.setText(f"放大镜 {value:.0f}×")
+        except (TypeError, ValueError):
+            pass
+
+    def show_magnifier(self, viewport_x: float, viewport_y: float) -> None:
+        """Enlarge the pixels around the cursor from the current viewport."""
+
+        if not self._magnifier_enabled or not self._pix.isVisible():
+            self._magnifier.hide()
+            return
+        try:
+            shot = self.viewport().grab().toImage()
+            if shot.isNull():
+                return
+            side = int(round(220 / self._magnifier_factor))
+            side = max(16, min(side, shot.width(), shot.height()))
+            cx = int(viewport_x)
+            cy = int(viewport_y)
+            x0 = min(max(0, cx - side // 2), max(0, shot.width() - side))
+            y0 = min(max(0, cy - side // 2), max(0, shot.height() - side))
+            crop = shot.copy(x0, y0, side, side)
+            enlarged = crop.scaled(
+                220,
+                220,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.FastTransformation,
+            )
+            self._magnifier.image.setPixmap(QPixmap.fromImage(enlarged))
+            self._magnifier.adjustSize()
+            self._place_widget(self._magnifier, viewport_x, viewport_y)
+            self._magnifier.show()
+            self._magnifier.raise_()
+        except Exception:
+            self._magnifier.hide()
+
+    def hide_magnifier(self) -> None:
+        self._magnifier.hide()
+
     def show_loupe(self, rgb, text: str, viewport_x: float, viewport_y: float) -> None:
         image = ndarray_to_qimage(rgb)
         if image.isNull():
@@ -395,8 +475,11 @@ class PreviewView(QGraphicsView):
             point = pos.toPoint()
             scene = self.mapToScene(point)
             self.pointer_moved.emit(float(scene.x()), float(scene.y()), float(point.x()), float(point.y()))
+            if self._magnifier_enabled:
+                self.show_magnifier(float(point.x()), float(point.y()))
         elif etype == QEvent.Type.Leave:
             self.pointer_left.emit()
+            self.hide_magnifier()
         return super().viewportEvent(event)
 
     def _fit_if_possible(self) -> None:
@@ -414,9 +497,9 @@ class PreviewView(QGraphicsView):
     def _emit_view_changed(self, *_args) -> None:
         self.view_changed.emit()
 
-    def _place_loupe(self, viewport_x: float, viewport_y: float) -> None:
-        width = self._loupe.sizeHint().width()
-        height = self._loupe.sizeHint().height()
+    def _place_widget(self, widget, viewport_x: float, viewport_y: float) -> None:
+        width = widget.sizeHint().width()
+        height = widget.sizeHint().height()
         view_w = self.viewport().width()
         view_h = self.viewport().height()
         x = int(viewport_x) + 18
@@ -427,5 +510,8 @@ class PreviewView(QGraphicsView):
             y = int(viewport_y) - height - 18
         x = max(4, min(x, max(4, view_w - width - 4)))
         y = max(4, min(y, max(4, view_h - height - 4)))
-        self._loupe.move(x, y)
-        self._loupe.resize(width, height)
+        widget.move(x, y)
+        widget.resize(width, height)
+
+    def _place_loupe(self, viewport_x: float, viewport_y: float) -> None:
+        self._place_widget(self._loupe, viewport_x, viewport_y)
